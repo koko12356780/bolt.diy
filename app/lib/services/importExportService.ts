@@ -1,8 +1,10 @@
+import { type UIMessage } from 'ai';
 import Cookies from 'js-cookie';
-import { type Message } from 'ai';
-import { getAllChats, deleteChat } from '~/lib/persistence/chats';
+import { removeSecureCookie, setSecureCookie } from '~/lib/api/secure-cookies';
+import { clearLegacyChatHistory } from '~/lib/persistence/chat-backup';
+import { getAllChats, deleteChat, deleteAllChats } from '~/lib/persistence/chats';
 
-interface ExtendedMessage extends Message {
+interface ExtendedMessage extends UIMessage {
   name?: string;
   function_call?: any;
   timestamp?: number;
@@ -26,27 +28,24 @@ export class ImportExportService {
       // Get all chats from the database using the getAllChats helper
       const chats = await getAllChats(db);
 
-      // Validate and sanitize each chat before export
-      const sanitizedChats = chats.map((chat) => ({
+      /*
+       * Copy each chat as-is. Messages must round-trip losslessly: the caller may use
+       * this export as an undo snapshot, and it backs up messages carrying `parts`,
+       * `annotations` and `experimental_attachments`, none of which fit a fixed key list.
+       */
+      const exportedChats = chats.map((chat) => ({
         id: chat.id,
         description: chat.description || '',
-        messages: chat.messages.map((msg: ExtendedMessage) => ({
-          id: msg.id,
-          role: msg.role,
-          content: msg.content,
-          name: msg.name,
-          function_call: msg.function_call,
-          timestamp: msg.timestamp,
-        })),
+        messages: chat.messages.map((msg: ExtendedMessage) => ({ ...msg })),
         timestamp: chat.timestamp,
         urlId: chat.urlId || null,
         metadata: chat.metadata || null,
       }));
 
-      console.log(`Successfully prepared ${sanitizedChats.length} chats for export`);
+      console.log(`Successfully prepared ${exportedChats.length} chats for export`);
 
       return {
-        chats: sanitizedChats,
+        chats: exportedChats,
         exportDate: new Date().toISOString(),
       };
     } catch (error) {
@@ -311,7 +310,7 @@ export class ImportExportService {
     cookieKeys.forEach((key) => {
       if (!cookiesToPreserve.includes(key)) {
         try {
-          Cookies.remove(key);
+          removeSecureCookie(key);
         } catch (err) {
           console.error(`Error removing cookie ${key}:`, err);
         }
@@ -344,19 +343,15 @@ export class ImportExportService {
    * Delete all chats from the database
    * @param db The IndexedDB database instance
    */
-  static async deleteAllChats(db: IDBDatabase): Promise<void> {
-    // Clear chat history from localStorage
-    localStorage.removeItem('bolt_chat_history');
-
-    // Clear chats from IndexedDB
+  static async deleteAllChats(db: IDBDatabase) {
     if (!db) {
       throw new Error('Database not initialized');
     }
 
-    // Get all chats and delete them one by one
-    const chats = await getAllChats(db);
-    const deletePromises = chats.map((chat) => deleteChat(db, chat.id));
-    await Promise.all(deletePromises);
+    const previous = await deleteAllChats(db);
+    clearLegacyChatHistory();
+
+    return previous;
   }
 
   // Private helper methods
@@ -687,7 +682,7 @@ export class ImportExportService {
    */
   private static _safeSetCookie(key: string, value: any): void {
     try {
-      Cookies.set(key, typeof value === 'string' ? value : JSON.stringify(value), { expires: 365 });
+      setSecureCookie(key, typeof value === 'string' ? value : JSON.stringify(value), { expires: 365 });
     } catch (err) {
       console.error(`Error setting cookie ${key}:`, err);
     }

@@ -1,7 +1,8 @@
+import Cookies from 'js-cookie';
 import React, { useState, useEffect, useCallback } from 'react';
 import { IconButton } from '~/components/ui/IconButton';
+import { setSecureCookie } from '~/lib/api/secure-cookies';
 import type { ProviderInfo } from '~/types/model';
-import Cookies from 'js-cookie';
 
 interface APIKeyManagerProps {
   provider: ProviderInfo;
@@ -18,6 +19,7 @@ const apiKeyMemoizeCache: { [k: string]: Record<string, string> } = {};
 
 export function getApiKeysFromCookies() {
   const storedApiKeys = Cookies.get('apiKeys');
+
   let parsedKeys: Record<string, string> = {};
 
   if (storedApiKeys) {
@@ -80,7 +82,7 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ provider, apiKey, 
     // Save to cookies
     const currentKeys = getApiKeysFromCookies();
     const newKeys = { ...currentKeys, [provider.name]: tempKey };
-    Cookies.set('apiKeys', JSON.stringify(newKeys));
+    setSecureCookie('apiKeys', JSON.stringify(newKeys));
 
     setIsEditing(false);
   };

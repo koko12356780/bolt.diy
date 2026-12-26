@@ -1,10 +1,11 @@
 import type { WebContainer } from '@webcontainer/api';
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
-import { webcontainer as webcontainerPromise } from '~/lib/webcontainer';
-import git, { type GitAuth, type PromiseFsClient } from 'isomorphic-git';
-import http from 'isomorphic-git/http/web';
+import type { GitAuth, PromiseFsClient } from 'isomorphic-git';
 import Cookies from 'js-cookie';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { toast } from 'react-toastify';
+import { setSecureCookie } from '~/lib/api/secure-cookies';
+import { webcontainer as webcontainerPromise } from '~/lib/webcontainer';
+import { markWorkspaceUsed } from '~/lib/webcontainer/workspace-usage';
 
 const lookupSavedPassword = (url: string) => {
   const domain = url.split('/')[2];
@@ -25,7 +26,7 @@ const lookupSavedPassword = (url: string) => {
 
 const saveGitAuth = (url: string, auth: GitAuth) => {
   const domain = url.split('/')[2];
-  Cookies.set(`git:${domain}`, JSON.stringify(auth));
+  setSecureCookie(`git:${domain}`, JSON.stringify(auth));
 };
 
 export function useGit() {
@@ -49,6 +50,13 @@ export function useGit() {
       }
 
       fileData.current = {};
+
+      let branch: string | undefined;
+      let baseUrl = url;
+
+      if (url.includes('#')) {
+        [baseUrl, branch] = url.split('#');
+      }
 
       /*
        * Skip Git initialization for now - let isomorphic-git handle it
@@ -74,27 +82,33 @@ export function useGit() {
           console.log(`Retrying git clone (attempt ${retryCount + 1})...`);
         }
 
+        const [{ default: git }, { default: http }] = await Promise.all([
+          import('isomorphic-git'),
+          import('isomorphic-git/http/web'),
+        ]);
+
         await git.clone({
           fs,
           http,
           dir: webcontainer.workdir,
-          url,
+          url: baseUrl,
           depth: 1,
           singleBranch: true,
+          ref: branch,
           corsProxy: '/api/git-proxy',
           headers,
           onProgress: (event) => {
             console.log('Git clone progress:', event);
           },
-          onAuth: (url) => {
-            let auth = lookupSavedPassword(url);
+          onAuth: (baseUrl) => {
+            let auth = lookupSavedPassword(baseUrl);
 
             if (auth) {
-              console.log('Using saved authentication for', url);
+              console.log('Using saved authentication for', baseUrl);
               return auth;
             }
 
-            console.log('Repository requires authentication:', url);
+            console.log('Repository requires authentication:', baseUrl);
 
             if (confirm('This repository requires authentication. Would you like to enter your GitHub credentials?')) {
               auth = {
@@ -106,16 +120,18 @@ export function useGit() {
               return { cancel: true };
             }
           },
-          onAuthFailure: (url, _auth) => {
-            console.error(`Authentication failed for ${url}`);
-            toast.error(`Authentication failed for ${url.split('/')[2]}. Please check your credentials and try again.`);
+          onAuthFailure: (baseUrl, _auth) => {
+            console.error(`Authentication failed for ${baseUrl}`);
+            toast.error(
+              `Authentication failed for ${baseUrl.split('/')[2]}. Please check your credentials and try again.`,
+            );
             throw new Error(
-              `Authentication failed for ${url.split('/')[2]}. Please check your credentials and try again.`,
+              `Authentication failed for ${baseUrl.split('/')[2]}. Please check your credentials and try again.`,
             );
           },
-          onAuthSuccess: (url, auth) => {
-            console.log(`Authentication successful for ${url}`);
-            saveGitAuth(url, auth);
+          onAuthSuccess: (baseUrl, auth) => {
+            console.log(`Authentication successful for ${baseUrl}`);
+            saveGitAuth(baseUrl, auth);
           },
         });
 
@@ -199,11 +215,16 @@ const getFs = (
         // Handle encoding properly based on data type
         if (data instanceof Uint8Array) {
           // For binary data, don't pass encoding
+          markWorkspaceUsed(webcontainer);
+
           const result = await webcontainer.fs.writeFile(relativePath, data);
+
           return result;
         } else {
           // For text data, use the encoding if provided
           const encoding = options?.encoding || 'utf8';
+          markWorkspaceUsed(webcontainer);
+
           const result = await webcontainer.fs.writeFile(relativePath, data, encoding);
 
           return result;
@@ -216,6 +237,8 @@ const getFs = (
       const relativePath = pathUtils.relative(webcontainer.workdir, path);
 
       try {
+        markWorkspaceUsed(webcontainer);
+
         const result = await webcontainer.fs.mkdir(relativePath, { ...options, recursive: true });
 
         return result;
@@ -410,6 +433,7 @@ const pathUtils = {
 
     // Find common parts at the start of both paths
     let commonLength = 0;
+
     const minLength = Math.min(fromParts.length, toParts.length);
 
     for (let i = 0; i < minLength; i++) {

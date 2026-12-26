@@ -14,6 +14,31 @@ export interface SupabaseProject {
     release_channel: string;
   };
   created_at: string;
+  stats?: {
+    database?: {
+      tables: number;
+      size: string;
+      size_mb?: number;
+      views?: number;
+      functions?: number;
+    };
+    storage?: {
+      objects: number;
+      size: string;
+      buckets?: number;
+      files?: number;
+      used_gb?: number;
+      available_gb?: number;
+    };
+    functions?: {
+      count: number;
+      deployed?: number;
+      invocations?: number;
+    };
+    auth?: {
+      users: number;
+    };
+  };
 }
 
 export interface SupabaseConnectionState {
@@ -26,8 +51,15 @@ export interface SupabaseConnectionState {
   credentials?: SupabaseCredentials;
 }
 
-const savedConnection = typeof localStorage !== 'undefined' ? localStorage.getItem('supabase_connection') : null;
-const savedCredentials = typeof localStorage !== 'undefined' ? localStorage.getItem('supabaseCredentials') : null;
+const storage =
+  typeof globalThis !== 'undefined' &&
+  typeof globalThis.localStorage !== 'undefined' &&
+  typeof globalThis.localStorage.getItem === 'function'
+    ? globalThis.localStorage
+    : null;
+
+const savedConnection = storage ? storage.getItem('supabase_connection') : null;
+const savedCredentials = storage ? storage.getItem('supabaseCredentials') : null;
 
 const initialState: SupabaseConnectionState = savedConnection
   ? JSON.parse(savedConnection)
@@ -49,9 +81,25 @@ if (savedCredentials && !initialState.credentials) {
 }
 
 export const supabaseConnection = atom<SupabaseConnectionState>(initialState);
+export const supabaseServerCredentialAvailable = atom<boolean | undefined>(undefined);
 
-if (initialState.token && !initialState.stats) {
-  fetchSupabaseStats(initialState.token).catch(console.error);
+let serverCredentialCheck: Promise<boolean> | undefined;
+
+export function checkSupabaseServerCredential(): Promise<boolean> {
+  serverCredentialCheck ??= fetch('/api/supabase')
+    .then(
+      (response) => response.status === 204,
+      () => false,
+    )
+    .then((available) => {
+      supabaseServerCredentialAvailable.set(available);
+      return available;
+    })
+    .finally(() => {
+      serverCredentialCheck = undefined;
+    });
+
+  return serverCredentialCheck;
 }
 
 export const isConnecting = atom(false);
@@ -98,16 +146,26 @@ export function updateSupabaseConnection(connection: Partial<SupabaseConnectionS
    * Always save the connection state to localStorage to persist across chats
    */
   if (connection.user || connection.token || connection.selectedProjectId !== undefined || connection.credentials) {
-    localStorage.setItem('supabase_connection', JSON.stringify(newState));
+    storage?.setItem('supabase_connection', JSON.stringify(newState));
 
     if (newState.credentials) {
-      localStorage.setItem('supabaseCredentials', JSON.stringify(newState.credentials));
+      storage?.setItem('supabaseCredentials', JSON.stringify(newState.credentials));
     } else {
-      localStorage.removeItem('supabaseCredentials');
+      storage?.removeItem('supabaseCredentials');
     }
   } else {
-    localStorage.removeItem('supabase_connection');
-    localStorage.removeItem('supabaseCredentials');
+    storage?.removeItem('supabase_connection');
+    storage?.removeItem('supabaseCredentials');
+  }
+}
+
+export function initializeSupabaseConnection() {
+  // Auto-connect using environment variable if available
+  const envToken = import.meta.env?.VITE_SUPABASE_ACCESS_TOKEN;
+
+  if (envToken && !supabaseConnection.get().token) {
+    updateSupabaseConnection({ token: envToken });
+    fetchSupabaseStats(envToken).catch(console.error);
   }
 }
 
@@ -134,7 +192,10 @@ export async function fetchSupabaseStats(token: string) {
 
     updateSupabaseConnection({
       user: data.user,
-      stats: data.stats,
+      stats: {
+        ...data.stats,
+        lastUpdated: new Date().toISOString(),
+      },
     });
   } catch (error) {
     console.error('Failed to fetch Supabase stats:', error);

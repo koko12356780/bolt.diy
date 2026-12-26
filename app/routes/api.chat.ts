@@ -1,108 +1,161 @@
-import { type ActionFunctionArgs } from '@remix-run/cloudflare';
-import { createDataStream, generateId } from 'ai';
+import { createUIMessageStreamResponse, generateId, isStepCount, toUIMessageStream, type UIMessage } from 'ai';
+import type { ActionFunctionArgs } from 'react-router';
+import { createChatUIMessageStream } from '~/lib/.server/api/chat-stream';
+import { toApiErrorResponse, toMissingCredentialError, toSafeStreamErrorMessage } from '~/lib/.server/api/errors';
+import { readJsonBody } from '~/lib/.server/api/read-body';
+import {
+  REQUEST_LIMITS,
+  asDesignScheme,
+  asFileMap,
+  asMessages,
+  chatRequestSchema,
+  parseBody,
+} from '~/lib/.server/api/schemas';
+import { createAgentLoopTools } from '~/lib/.server/llm/agent-loop';
+import { createAgentStreamRecovery } from '~/lib/.server/llm/agent-stream';
 import { MAX_RESPONSE_SEGMENTS, MAX_TOKENS, type FileMap } from '~/lib/.server/llm/constants';
-import { CONTINUE_PROMPT } from '~/lib/common/prompts/prompts';
-import { streamText, type Messages, type StreamingOptions } from '~/lib/.server/llm/stream-text';
-import SwitchableStream from '~/lib/.server/llm/switchable-stream';
-import type { IProviderSetting } from '~/types/model';
-import { createScopedLogger } from '~/utils/logger';
-import { getFilePaths, selectContext } from '~/lib/.server/llm/select-context';
-import type { ContextAnnotation, ProgressAnnotation } from '~/types/context';
-import { WORK_DIR } from '~/utils/constants';
+import { getRecentChatStart, shouldOptimizeRequestContext } from '~/lib/.server/llm/context-optimization';
 import { createSummary } from '~/lib/.server/llm/create-summary';
+import { repairBuildToolCall } from '~/lib/.server/llm/project-tool-input';
+import { getWebResearchInstructions } from '~/lib/.server/llm/prompt-web-tools';
+import { getFilePaths, selectContext } from '~/lib/.server/llm/select-context';
+import { streamText, type StreamingOptions } from '~/lib/.server/llm/stream-text';
 import { extractPropertiesFromMessage } from '~/lib/.server/llm/utils';
-import type { DesignScheme } from '~/types/design-scheme';
+import { getApiKeysFromCookie, getProviderSettingsFromCookie } from '~/lib/api/cookies';
+import { getAgentLoopProgress } from '~/lib/common/agentLoop';
+import { CONTINUE_PROMPT } from '~/lib/common/prompts/prompts';
+import { getStarterBuildProgress } from '~/lib/common/starterBuild';
+import { createMessage, getMessageText } from '~/lib/persistence/messageMigration';
+import { getPluginToolDescriptions, getPluginTools } from '~/lib/plugins/adapters';
+import { getProjectToolNames, projectToolDefinitions } from '~/lib/runtime/projectMcp.shared';
+import { withSecurity } from '~/lib/security';
 import { MCPService } from '~/lib/services/mcpService';
-
-export async function action(args: ActionFunctionArgs) {
-  return chatAction(args);
-}
+import type { ContextAnnotation, ProgressAnnotation, ToolCallAnnotation } from '~/types/context';
+import type { IProviderSetting } from '~/types/model';
+import { WORK_DIR } from '~/utils/constants';
+import { createScopedLogger } from '~/utils/logger';
 
 const logger = createScopedLogger('api.chat');
 
-function parseCookies(cookieHeader: string): Record<string, string> {
-  const cookies: Record<string, string> = {};
-
-  const items = cookieHeader.split(';').map((cookie) => cookie.trim());
-
-  items.forEach((item) => {
-    const [name, ...rest] = item.split('=');
-
-    if (name && rest) {
-      const decodedName = decodeURIComponent(name.trim());
-      const decodedValue = decodeURIComponent(rest.join('=').trim());
-      cookies[decodedName] = decodedValue;
-    }
-  });
-
-  return cookies;
-}
+export const action = withSecurity(chatAction, {
+  allowedMethods: ['POST'],
+});
 
 async function chatAction({ context, request }: ActionFunctionArgs) {
-  const { messages, files, promptId, contextOptimization, supabase, chatMode, designScheme, maxLLMSteps } =
-    await request.json<{
-      messages: Messages;
-      files: any;
-      promptId?: string;
-      contextOptimization: boolean;
-      chatMode: 'discuss' | 'build';
-      designScheme?: DesignScheme;
-      supabase?: {
-        isConnected: boolean;
-        hasSelectedProject: boolean;
-        credentials?: {
-          anonKey?: string;
-          supabaseUrl?: string;
-        };
-      };
-      maxLLMSteps: number;
-    }>();
+  /*
+   * Validation happens before any provider work, not inside the try block below.
+   * `request.json<T>()` only asserts a TypeScript type — at runtime a crafted
+   * body with `maxLLMSteps: 100000` or an unbounded `files` map sailed straight
+   * into streamText. This reads the body under a byte budget, then checks it
+   * against a schema, so malformed input costs one parse and no model calls.
+   */
+  const rawBody = await readJsonBody(request, { maxBytes: REQUEST_LIMITS.MAX_CHAT_BODY_BYTES });
+
+  let body;
+
+  try {
+    body = parseBody(chatRequestSchema, rawBody, 'chat');
+  } catch (error) {
+    return toApiErrorResponse(error);
+  }
+
+  const {
+    promptId,
+    contextOptimization,
+    supabase,
+    chatMode,
+    agentMode,
+    maxLLMSteps,
+    webSearchEnabled = true,
+    connectorEnabled,
+  } = body;
+
+  const messages = asMessages(body.messages);
+  const starterBuild = chatMode === 'build' ? getStarterBuildProgress(messages) : getStarterBuildProgress([]);
+  const agentLoopEnabled = chatMode === 'build' && (agentMode || starterBuild.status !== 'inactive');
+  const agentProgress = getAgentLoopProgress(messages, agentLoopEnabled);
+  const files = asFileMap(body.files);
+  const designScheme = asDesignScheme(body.designScheme);
 
   const cookieHeader = request.headers.get('Cookie');
-  const apiKeys = JSON.parse(parseCookies(cookieHeader || '').apiKeys || '{}');
-  const providerSettings: Record<string, IProviderSetting> = JSON.parse(
-    parseCookies(cookieHeader || '').providers || '{}',
-  );
+  const apiKeys = getApiKeysFromCookie(cookieHeader);
+  const providerSettings: Record<string, IProviderSetting> = getProviderSettingsFromCookie(cookieHeader);
 
-  const stream = new SwitchableStream();
+  /*
+   * SwitchableStream is no longer used: its .switches counter was the only
+   * thing read and it never advanced, which left the MAX_RESPONSE_SEGMENTS guard
+   * dead. Continuation segments are now counted explicitly below.
+   */
 
   const cumulativeUsage = {
     completionTokens: 0,
     promptTokens: 0,
     totalTokens: 0,
   };
-  const encoder: TextEncoder = new TextEncoder();
-  let progressCounter: number = 1;
 
   try {
     const mcpService = MCPService.getInstance();
-    const totalMessageContent = messages.reduce((acc, message) => acc + message.content, '');
+    const totalMessageContent = messages.reduce((acc, message) => acc + getMessageText(message), '');
     logger.debug(`Total message length: ${totalMessageContent.split(' ').length}, words`);
 
-    let lastChunk: string | undefined = undefined;
+    /*
+     * Counts model responses, including the initial response. This used to read SwitchableStream.switches,
+     * which is only incremented by switchSource() and is never called, so the
+     * MAX_RESPONSE_SEGMENTS guard was dead and a model that kept returning
+     * finishReason 'length' could recurse without bound.
+     */
+    let responseSegments = 1;
 
-    const dataStream = createDataStream({
-      async execute(dataStream) {
+    const uiStream = createChatUIMessageStream(messages, {
+      async execute({ writer }) {
+        let progressCounter = 1;
+
+        const writeProgress = (
+          label: ProgressAnnotation['label'],
+          status: ProgressAnnotation['status'],
+          message: string,
+        ) => {
+          writer.write({
+            type: 'data-progress',
+            data: { type: 'progress', label, status, order: progressCounter++, message } satisfies ProgressAnnotation,
+          });
+        };
+
+        const disabledTools = Object.entries(body.toolEnabled ?? {})
+          .filter(([, enabled]) => !enabled)
+          .map(([toolName]) => toolName);
+
         const filePaths = getFilePaths(files || {});
+
         let filteredFiles: FileMap | undefined = undefined;
         let summary: string | undefined = undefined;
-        let messageSliceId = 0;
 
-        const processedMessages = await mcpService.processToolInvocations(messages, dataStream);
+        const isInitialTemplateRequest = messages.some(
+          (message) =>
+            message.role === 'assistant' &&
+            /<boltArtifact\b[^>]*\bid=["']imported-files["']/i.test(getMessageText(message)),
+        );
 
-        if (processedMessages.length > 3) {
-          messageSliceId = processedMessages.length - 3;
-        }
+        const processedMessages =
+          chatMode === 'build'
+            ? await mcpService.processToolInvocations(messages, writer, {
+                browserUseCloudEnabled: connectorEnabled?.browserUseCloud === true,
+                disabledTools,
+              })
+            : messages;
 
-        if (filePaths.length > 0 && contextOptimization) {
+        const messageSliceId = getRecentChatStart(processedMessages);
+
+        if (
+          shouldOptimizeRequestContext({
+            enabled: contextOptimization,
+            agentLoopEnabled,
+            isInitialTemplateRequest,
+            hasFiles: filePaths.length > 0,
+          })
+        ) {
           logger.debug('Generating Chat Summary');
-          dataStream.writeData({
-            type: 'progress',
-            label: 'summary',
-            status: 'in-progress',
-            order: progressCounter++,
-            message: 'Analysing Request',
-          } satisfies ProgressAnnotation);
+          writeProgress('summary', 'in-progress', 'Analysing Request');
 
           // Create a summary of the chat
           console.log(`Messages count: ${processedMessages.length}`);
@@ -117,35 +170,22 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
             onFinish(resp) {
               if (resp.usage) {
                 logger.debug('createSummary token usage', JSON.stringify(resp.usage));
-                cumulativeUsage.completionTokens += resp.usage.completionTokens || 0;
-                cumulativeUsage.promptTokens += resp.usage.promptTokens || 0;
+                cumulativeUsage.completionTokens += (resp.usage as any)?.outputTokens || 0;
+                cumulativeUsage.promptTokens += (resp.usage as any)?.inputTokens || 0;
                 cumulativeUsage.totalTokens += resp.usage.totalTokens || 0;
               }
             },
           });
-          dataStream.writeData({
-            type: 'progress',
-            label: 'summary',
-            status: 'complete',
-            order: progressCounter++,
-            message: 'Analysis Complete',
-          } satisfies ProgressAnnotation);
+          writeProgress('summary', 'complete', 'Analysis Complete');
 
-          dataStream.writeMessageAnnotation({
-            type: 'chatSummary',
-            summary,
-            chatId: processedMessages.slice(-1)?.[0]?.id,
-          } as ContextAnnotation);
+          writer.write({
+            type: 'data-chatSummary',
+            data: { summary, chatId: processedMessages.slice(-1)?.[0]?.id } as ContextAnnotation,
+          });
 
           // Update context buffer
           logger.debug('Updating Context Buffer');
-          dataStream.writeData({
-            type: 'progress',
-            label: 'context',
-            status: 'in-progress',
-            order: progressCounter++,
-            message: 'Determining Files to Read',
-          } satisfies ProgressAnnotation);
+          writeProgress('context', 'in-progress', 'Determining Files to Read');
 
           // Select context files
           console.log(`Messages count: ${processedMessages.length}`);
@@ -153,7 +193,7 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
             messages: [...processedMessages],
             env: context.cloudflare?.env,
             apiKeys,
-            files,
+            files: files ?? {},
             providerSettings,
             promptId,
             contextOptimization,
@@ -161,8 +201,8 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
             onFinish(resp) {
               if (resp.usage) {
                 logger.debug('selectContext token usage', JSON.stringify(resp.usage));
-                cumulativeUsage.completionTokens += resp.usage.completionTokens || 0;
-                cumulativeUsage.promptTokens += resp.usage.promptTokens || 0;
+                cumulativeUsage.completionTokens += (resp.usage as any)?.outputTokens || 0;
+                cumulativeUsage.promptTokens += (resp.usage as any)?.inputTokens || 0;
                 cumulativeUsage.totalTokens += resp.usage.totalTokens || 0;
               }
             },
@@ -172,88 +212,218 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
             logger.debug(`files in context : ${JSON.stringify(Object.keys(filteredFiles))}`);
           }
 
-          dataStream.writeMessageAnnotation({
-            type: 'codeContext',
-            files: Object.keys(filteredFiles).map((key) => {
-              let path = key;
+          writer.write({
+            type: 'data-codeContext',
+            data: {
+              files: Object.keys(filteredFiles).map((key) => {
+                let path = key;
 
-              if (path.startsWith(WORK_DIR)) {
-                path = path.replace(WORK_DIR, '');
-              }
+                if (path.startsWith(WORK_DIR)) {
+                  path = path.replace(WORK_DIR, '');
+                }
 
-              return path;
-            }),
-          } as ContextAnnotation);
+                return path;
+              }),
+            } as ContextAnnotation,
+          });
 
-          dataStream.writeData({
-            type: 'progress',
-            label: 'context',
-            status: 'complete',
-            order: progressCounter++,
-            message: 'Code Files Selected',
-          } satisfies ProgressAnnotation);
+          writeProgress('context', 'complete', 'Code Files Selected');
 
           // logger.debug('Code Files Selected');
         }
 
-        const options: StreamingOptions = {
+        const mcpTools =
+          chatMode === 'build'
+            ? mcpService.getToolsWithoutExecute({
+                disabledServers: connectorEnabled?.browserUseCloud === true ? [] : ['browser-use-cloud'],
+                disabledTools,
+              })
+            : {};
+
+        const enabledPlugins = chatMode === 'build' ? (body.plugins ?? []) : [];
+
+        const pluginTools = getPluginTools(enabledPlugins, disabledTools);
+
+        const browserUseToolNames = Object.keys(mcpTools).filter(
+          (toolName) => mcpService.getToolServerName(toolName) === 'browser-use-cloud',
+        );
+
+        const projectTools =
+          chatMode === 'build'
+            ? Object.fromEntries(
+                getProjectToolNames(webSearchEnabled).map((name) => [name, projectToolDefinitions[name]]),
+              )
+            : {};
+
+        const agentLoop = createAgentLoopTools(
+          processedMessages,
+          agentLoopEnabled,
+          starterBuild.status !== 'inactive',
+          [...Object.keys(mcpTools), ...Object.keys(projectTools), ...Object.keys(pluginTools)],
+        );
+
+        const agentTools = agentProgress.status !== 'inactive' ? agentLoop.tools : {};
+
+        const pluginAndProjectToolNames = [
+          ...Object.keys(projectTools),
+          ...Object.keys(pluginTools),
+          ...Object.keys(agentTools),
+        ];
+
+        const collisions = pluginAndProjectToolNames.filter(
+          (name, index) => name in mcpTools || pluginAndProjectToolNames.indexOf(name) !== index,
+        );
+
+        if (collisions.length > 0) {
+          throw new Error(`Built-in MCP tool name conflict: ${collisions.join(', ')}`);
+        }
+
+        const tools = { ...mcpTools, ...projectTools, ...pluginTools, ...agentTools };
+        const pluginToolDescriptions = getPluginToolDescriptions(enabledPlugins);
+        const hasTools = Object.keys(tools).length > 0;
+        const recoveringAgent = agentProgress.status === 'pending';
+
+        const notifyRetry = (reason: 'tool-call' | 'provider') => {
+          writeProgress(
+            'response',
+            'in-progress',
+            reason === 'tool-call'
+              ? 'The model missed a required tool call. Retrying the current step; completed work is preserved.'
+              : 'Provider response stalled. Retrying the current step; completed work is preserved.',
+          );
+        };
+
+        const recovery = createAgentStreamRecovery(notifyRetry);
+
+        const mapStreamError = (error: unknown) =>
+          toSafeStreamErrorMessage(recoveringAgent ? recovery.getError(error) : error);
+
+        const options: Omit<StreamingOptions, 'messages'> = {
           supabaseConnection: supabase,
-          toolChoice: 'auto',
-          tools: mcpService.toolsWithoutExecute,
-          maxSteps: maxLLMSteps,
-          onStepFinish: ({ toolCalls }) => {
-            // add tool call annotations for frontend processing
+          system: getWebResearchInstructions({
+            browserUseToolNames,
+            webToolNames: Object.keys(projectTools).filter(
+              (toolName) => toolName === 'web_search' || toolName === 'web_fetch',
+            ),
+          }),
+
+          ...(hasTools
+            ? { tools, ...(agentProgress.status !== 'inactive' ? { prepareStep: agentLoop.prepareStep } : {}) }
+            : {}),
+          ...(chatMode === 'build' ? { repairToolCall: repairBuildToolCall } : {}),
+
+          /*
+           * isStepCount(undefined) can never be true, and supplying it replaces
+           * v7's own default of isStepCount(1), so the step cap would be dead.
+           */
+          /*
+           * Agent mode can take several inspect/edit/check cycles, but keeps a
+           * hard per-request ceiling even if the user's general step setting is higher.
+           */
+          stopWhen: isStepCount(agentLoopEnabled ? Math.min(maxLLMSteps ?? 12, 12) : (maxLLMSteps ?? 1)),
+          timeout: recoveringAgent ? { stepMs: 660_000, totalMs: 900_000 } : { chunkMs: 45_000 },
+          ...(recoveringAgent
+            ? { streamRetries: 0, onError: recovery.onError, onToolCallRetry: () => notifyRetry('tool-call') }
+            : {}),
+
+          abortSignal: request.signal,
+          telemetry: { functionId: 'bolt-chat' },
+          onStepEnd: ({ toolCalls, finishReason }) => {
+            if (finishReason !== 'error') {
+              recovery.stepSucceeded();
+            }
+
             toolCalls.forEach((toolCall) => {
-              mcpService.processToolCall(toolCall, dataStream);
+              mcpService.processToolCall(toolCall, writer);
+
+              const toolName = toolCall.toolName;
+
+              if (toolName in projectTools) {
+                writer.write({
+                  type: 'data-toolCall',
+                  data: {
+                    type: 'toolCall',
+                    toolCallId: toolCall.toolCallId,
+                    serverName: toolName.startsWith('web_') ? 'Web MCP' : 'Project MCP',
+                    toolName,
+                    toolDescription:
+                      projectToolDefinitions[toolName as keyof typeof projectToolDefinitions].description,
+                  } satisfies ToolCallAnnotation,
+                });
+              } else if (toolName in agentTools) {
+                writer.write({
+                  type: 'data-toolCall',
+                  data: {
+                    type: 'toolCall',
+                    toolCallId: toolCall.toolCallId,
+                    serverName: 'Agent',
+                    toolName,
+                    toolDescription: String(agentLoop.tools[toolName as keyof typeof agentLoop.tools].description),
+                  } satisfies ToolCallAnnotation,
+                });
+              } else if (toolName in pluginToolDescriptions) {
+                const pluginTool = pluginToolDescriptions[toolName];
+                writer.write({
+                  type: 'data-toolCall',
+                  data: {
+                    type: 'toolCall',
+                    toolCallId: toolCall.toolCallId,
+                    serverName: pluginTool.pluginId,
+                    toolName,
+                    toolDescription: pluginTool.description,
+                  } satisfies ToolCallAnnotation,
+                });
+              }
             });
           },
-          onFinish: async ({ text: content, finishReason, usage }) => {
+          onEnd: async ({ text: content, finishReason, usage }) => {
             logger.debug('usage', JSON.stringify(usage));
 
             if (usage) {
-              cumulativeUsage.completionTokens += usage.completionTokens || 0;
-              cumulativeUsage.promptTokens += usage.promptTokens || 0;
+              cumulativeUsage.completionTokens += usage.outputTokens || 0;
+              cumulativeUsage.promptTokens += usage.inputTokens || 0;
               cumulativeUsage.totalTokens += usage.totalTokens || 0;
             }
 
+            if (finishReason === 'error') {
+              return;
+            }
+
             if (finishReason !== 'length') {
-              dataStream.writeMessageAnnotation({
-                type: 'usage',
-                value: {
+              writer.write({
+                type: 'data-usage',
+                data: {
                   completionTokens: cumulativeUsage.completionTokens,
                   promptTokens: cumulativeUsage.promptTokens,
                   totalTokens: cumulativeUsage.totalTokens,
                 },
               });
-              dataStream.writeData({
-                type: 'progress',
-                label: 'response',
-                status: 'complete',
-                order: progressCounter++,
-                message: 'Response Generated',
-              } satisfies ProgressAnnotation);
+              writeProgress('response', 'complete', 'Response Generated');
               await new Promise((resolve) => setTimeout(resolve, 0));
 
-              // stream.close();
               return;
             }
 
-            if (stream.switches >= MAX_RESPONSE_SEGMENTS) {
+            if (responseSegments >= MAX_RESPONSE_SEGMENTS) {
               throw Error('Cannot continue message: Maximum segments reached');
             }
 
-            const switchesLeft = MAX_RESPONSE_SEGMENTS - stream.switches;
+            responseSegments += 1;
+
+            const switchesLeft = MAX_RESPONSE_SEGMENTS - responseSegments;
 
             logger.info(`Reached max token limit (${MAX_TOKENS}): Continuing message (${switchesLeft} switches left)`);
 
             const lastUserMessage = processedMessages.filter((x) => x.role == 'user').slice(-1)[0];
             const { model, provider } = extractPropertiesFromMessage(lastUserMessage);
-            processedMessages.push({ id: generateId(), role: 'assistant', content });
-            processedMessages.push({
-              id: generateId(),
-              role: 'user',
-              content: `[Model: ${model}]\n\n[Provider: ${provider}]\n\n${CONTINUE_PROMPT}`,
-            });
+            processedMessages.push(createMessage({ id: generateId(), role: 'assistant', text: content }) as UIMessage);
+            processedMessages.push(
+              createMessage({
+                id: generateId(),
+                role: 'user',
+                text: `[Model: ${model}]\n\n[Provider: ${provider}]\n\n${CONTINUE_PROMPT}`,
+              }) as UIMessage,
+            );
 
             const result = await streamText({
               messages: [...processedMessages],
@@ -266,35 +436,26 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
               contextOptimization,
               contextFiles: filteredFiles,
               chatMode,
+              agentMode,
               designScheme,
               summary,
               messageSliceId,
             });
 
-            result.mergeIntoDataStream(dataStream);
-
-            (async () => {
-              for await (const part of result.fullStream) {
-                if (part.type === 'error') {
-                  const error: any = part.error;
-                  logger.error(`${error}`);
-
-                  return;
-                }
-              }
-            })();
+            writer.merge(
+              toUIMessageStream({
+                stream: result.stream,
+                sendStart: false,
+                sendFinish: false,
+                onError: mapStreamError,
+              }),
+            );
 
             return;
           },
         };
 
-        dataStream.writeData({
-          type: 'progress',
-          label: 'response',
-          status: 'in-progress',
-          order: progressCounter++,
-          message: 'Generating Response',
-        } satisfies ProgressAnnotation);
+        writeProgress('response', 'in-progress', 'Generating Response');
 
         const result = await streamText({
           messages: [...processedMessages],
@@ -307,102 +468,67 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
           contextOptimization,
           contextFiles: filteredFiles,
           chatMode,
+          agentMode,
           designScheme,
           summary,
           messageSliceId,
         });
 
-        (async () => {
-          for await (const part of result.fullStream) {
-            if (part.type === 'error') {
-              const error: any = part.error;
-              logger.error(`${error}`);
+        writer.merge(
+          toUIMessageStream({
+            stream: result.stream,
+            sendStart: false,
+            sendFinish: true,
 
-              return;
-            }
-          }
-        })();
-        result.mergeIntoDataStream(dataStream);
+            /*
+             * This is the hook that actually decides what the client sees. The
+             * model's errors are turned into chunks by *this* `toUIMessageStream`,
+             * and its own default is `() => 'An error occurred.'`. Passing the
+             * mapper only to the outer `createUIMessageStream` (or to `streamText`)
+             * left every failure showing the generic string.
+             */
+            onError: mapStreamError,
+          }),
+        );
       },
-      onError: (error: any) => `Custom error: ${error.message}`,
-    }).pipeThrough(
-      new TransformStream({
-        transform: (chunk, controller) => {
-          if (!lastChunk) {
-            lastChunk = ' ';
-          }
 
-          if (typeof chunk === 'string') {
-            if (chunk.startsWith('g') && !lastChunk.startsWith('g')) {
-              controller.enqueue(encoder.encode(`0: "<div class=\\"__boltThought__\\">"\n`));
-            }
-
-            if (lastChunk.startsWith('g') && !chunk.startsWith('g')) {
-              controller.enqueue(encoder.encode(`0: "</div>\\n"\n`));
-            }
-          }
-
-          lastChunk = chunk;
-
-          let transformedChunk = chunk;
-
-          if (typeof chunk === 'string' && chunk.startsWith('g')) {
-            let content = chunk.split(':').slice(1).join(':');
-
-            if (content.endsWith('\n')) {
-              content = content.slice(0, content.length - 1);
-            }
-
-            transformedChunk = `0:${content}\n`;
-          }
-
-          // Convert the string stream to a byte stream
-          const str = typeof transformedChunk === 'string' ? transformedChunk : JSON.stringify(transformedChunk);
-          controller.enqueue(encoder.encode(str));
-        },
-      }),
-    );
-
-    return new Response(dataStream, {
-      status: 200,
-      headers: {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        Connection: 'keep-alive',
-        'Cache-Control': 'no-cache',
-        'Text-Encoding': 'chunked',
+      /*
+       * Staleness detection used to be torn down by the tail of the parallel
+       * fullStream loop. With a single consumer, onEnd is the reliable signal
+       * that every merged stream has drained.
+       */
+      onEnd: () => {
+        // no-op: stream is managed by merged consumer
+      },
+      onError: (error: any) => {
+        return toSafeStreamErrorMessage(error);
       },
     });
-  } catch (error: any) {
-    logger.error(error);
 
-    const errorResponse = {
-      error: true,
-      message: error.message || 'An unexpected error occurred',
-      statusCode: error.statusCode || 500,
-      isRetryable: error.isRetryable !== false, // Default to retryable unless explicitly false
-      provider: error.provider || 'unknown',
-    };
+    /*
+     * createUIMessageStreamResponse sets the whole SSE header set, including
+     * `x-vercel-ai-ui-message-stream: v1`, and pipes the chunk stream through
+     * JsonToSseTransformStream. The v4 hand-rolled headers are gone; note that
+     * `Text-Encoding: chunked` is meaningless on the Fetch API and was dropped.
+     */
+    return createUIMessageStreamResponse({
+      stream: uiStream,
+      keepAliveMs: 15_000,
+    });
+  } catch (error: unknown) {
+    logger.error('Chat route error');
 
-    if (error.message?.includes('API key')) {
-      return new Response(
-        JSON.stringify({
-          ...errorResponse,
-          message: 'Invalid or missing API key',
-          statusCode: 401,
-          isRetryable: false,
-        }),
-        {
-          status: 401,
-          headers: { 'Content-Type': 'application/json' },
-          statusText: 'Unauthorized',
-        },
-      );
+    /*
+     * Same credential check as before, but as a typed error so the status,
+     * retryability and provider survive into the response body. The client reads
+     * those fields to pick its alert type, so they are part of the contract.
+     */
+    const message = error instanceof Error ? error.message : String(error);
+
+    if (message.includes('API key')) {
+      return toApiErrorResponse(toMissingCredentialError('unknown', message));
     }
 
-    return new Response(JSON.stringify(errorResponse), {
-      status: errorResponse.statusCode,
-      headers: { 'Content-Type': 'application/json' },
-      statusText: 'Error',
-    });
+    return toApiErrorResponse(error);
   }
 }

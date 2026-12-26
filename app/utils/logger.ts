@@ -17,21 +17,21 @@ interface Logger {
 let currentLevel: DebugLevel = import.meta.env.VITE_LOG_LEVEL || (import.meta.env.DEV ? 'debug' : 'info');
 
 export const logger: Logger = {
-  trace: (...messages: any[]) => log('trace', undefined, messages),
-  debug: (...messages: any[]) => log('debug', undefined, messages),
-  info: (...messages: any[]) => log('info', undefined, messages),
-  warn: (...messages: any[]) => log('warn', undefined, messages),
-  error: (...messages: any[]) => log('error', undefined, messages),
+  trace: (...messages: any[]) => logWithDebugCapture('trace', undefined, messages),
+  debug: (...messages: any[]) => logWithDebugCapture('debug', undefined, messages),
+  info: (...messages: any[]) => logWithDebugCapture('info', undefined, messages),
+  warn: (...messages: any[]) => logWithDebugCapture('warn', undefined, messages),
+  error: (...messages: any[]) => logWithDebugCapture('error', undefined, messages),
   setLevel,
 };
 
 export function createScopedLogger(scope: string): Logger {
   return {
-    trace: (...messages: any[]) => log('trace', scope, messages),
-    debug: (...messages: any[]) => log('debug', scope, messages),
-    info: (...messages: any[]) => log('info', scope, messages),
-    warn: (...messages: any[]) => log('warn', scope, messages),
-    error: (...messages: any[]) => log('error', scope, messages),
+    trace: (...messages: any[]) => logWithDebugCapture('trace', scope, messages),
+    debug: (...messages: any[]) => logWithDebugCapture('debug', scope, messages),
+    info: (...messages: any[]) => logWithDebugCapture('info', scope, messages),
+    warn: (...messages: any[]) => logWithDebugCapture('warn', scope, messages),
+    error: (...messages: any[]) => logWithDebugCapture('error', scope, messages),
     setLevel,
   };
 }
@@ -123,3 +123,20 @@ function getColorForLevel(level: DebugLevel): string {
 }
 
 export const renderLogger = createScopedLogger('Render');
+
+type LogMessageLevel = Exclude<DebugLevel, 'none'>;
+
+let captureDebugLog: ((level: LogMessageLevel, scope: string | undefined, messages: any[]) => void) | undefined;
+
+export function setDebugLogCapture(handler: typeof captureDebugLog) {
+  captureDebugLog = handler;
+}
+
+// Override the log function to also capture to debug logger
+
+function logWithDebugCapture(level: LogMessageLevel, scope: string | undefined, messages: any[]) {
+  // Call original log function (the one that does the actual console logging)
+  log(level, scope, messages);
+
+  captureDebugLog?.(level, scope, messages);
+}

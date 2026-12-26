@@ -1,19 +1,36 @@
+import { useStore } from '@nanostores/react';
 import { motion, type Variants } from 'framer-motion';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Activity, lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'react-toastify';
-import { Dialog, DialogButton, DialogDescription, DialogRoot, DialogTitle } from '~/components/ui/Dialog';
-import { ThemeSwitch } from '~/components/ui/ThemeSwitch';
-import { ControlPanel } from '~/components/@settings/core/ControlPanel';
-import { SettingsButton } from '~/components/ui/SettingsButton';
-import { Button } from '~/components/ui/Button';
-import { db, deleteById, getAll, chatId, type ChatHistoryItem, useChatHistory } from '~/lib/persistence';
-import { cubicEasingFn } from '~/utils/easings';
 import { HistoryItem } from './HistoryItem';
 import { binDates } from './date-binning';
+import { ControlPanel } from '~/components/@settings/core/ControlPanel';
+import type { TabType } from '~/components/@settings/core/types';
+import { loadTranscript, transcriptModule } from '~/components/chat/load-transcript';
+import { Button } from '~/components/ui/Button';
+import { Dialog, DialogButton, DialogDescription, DialogRoot, DialogTitle } from '~/components/ui/Dialog';
+import { SettingsButton, HelpButton } from '~/components/ui/SettingsButton';
+import { ThemeSwitch } from '~/components/ui/ThemeSwitch';
 import { useSearchFilter } from '~/lib/hooks/useSearchFilter';
+import { prefetchComponent } from '~/lib/performance/prefetch';
+import {
+  db,
+  deleteById,
+  getAllChatRecords,
+  chatId,
+  getChatHistoryTitle,
+  invalidateChatCache,
+  migrateChatMessages,
+  type ChatHistoryEntry,
+  useChatHistory,
+} from '~/lib/persistence';
+import { DEFAULT_AVATAR, profileStore } from '~/lib/stores/profile';
 import { classNames } from '~/utils/classNames';
-import { useStore } from '@nanostores/react';
-import { profileStore } from '~/lib/stores/profile';
+import { cubicEasingFn } from '~/utils/easings';
+
+const DocumentationPanel = lazy(() =>
+  import('~/components/ui/DocumentationPanel').then((module) => ({ default: module.DocumentationPanel })),
+);
 
 const menuVariants = {
   closed: {
@@ -36,10 +53,10 @@ const menuVariants = {
   },
 } satisfies Variants;
 
+const chatSearchFields = ['description'] satisfies (keyof ChatHistoryEntry)[];
+
 type DialogContent =
-  | { type: 'delete'; item: ChatHistoryItem }
-  | { type: 'bulkDelete'; items: ChatHistoryItem[] }
-  | null;
+  { type: 'delete'; item: ChatHistoryEntry } | { type: 'bulkDelete'; items: ChatHistoryEntry[] } | null;
 
 function CurrentDateTime() {
   const [dateTime, setDateTime] = useState(new Date());
@@ -63,26 +80,94 @@ function CurrentDateTime() {
   );
 }
 
+interface ChatHistoryListProps {
+  items: ChatHistoryEntry[];
+  activeChatId: string | undefined;
+  selectionMode: boolean;
+  selectedItems: string[];
+  onToggleSelection: (id: string) => void;
+  onDelete: (content: DialogContent) => void;
+  onHistoryChange: () => void;
+  onOpen: () => void;
+}
+
+const ChatHistoryList = memo(
+  ({
+    items,
+    activeChatId,
+    selectionMode,
+    selectedItems,
+    onToggleSelection,
+    onDelete,
+    onHistoryChange,
+    onOpen,
+  }: ChatHistoryListProps) => {
+    const { duplicateCurrentChat, exportChat } = useChatHistory({ loadHistory: false });
+
+    return binDates(items).map(({ category, items }) => (
+      <div key={category} className="mt-2 first:mt-0 space-y-1">
+        <div className="text-xs font-medium text-bolt-elements-textTertiary sticky top-0 z-1 bg-bolt-elements-background-depth-1 px-4 py-1">
+          {category}
+        </div>
+        <div className="space-y-0.5 pr-1">
+          {items.map((item) => (
+            <HistoryItem
+              key={item.id}
+              item={item}
+              activeChatId={activeChatId}
+              exportChat={exportChat}
+              onDelete={() => onDelete({ type: 'delete', item })}
+              onOpen={onOpen}
+              onDuplicate={async () => {
+                await duplicateCurrentChat(item.id);
+                onHistoryChange();
+              }}
+              selectionMode={selectionMode}
+              isSelected={selectedItems.includes(item.id)}
+              onToggleSelection={onToggleSelection}
+            />
+          ))}
+        </div>
+      </div>
+    ));
+  },
+);
+
 export const Menu = () => {
-  const { duplicateCurrentChat, exportChat } = useChatHistory();
+  const activeChatId = useStore(chatId);
   const menuRef = useRef<HTMLDivElement>(null);
-  const [list, setList] = useState<ChatHistoryItem[]>([]);
+  const [list, setList] = useState<ChatHistoryEntry[]>([]);
   const [open, setOpen] = useState(false);
   const [dialogContent, setDialogContent] = useState<DialogContent>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isDocumentationOpen, setIsDocumentationOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<TabType>();
   const profile = useStore(profileStore);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedItems, setSelectedItems] = useState<string[]>([]);
+  const closeSidebar = useCallback(() => setOpen(false), []);
 
   const { filteredItems: filteredList, handleSearchChange } = useSearchFilter({
     items: list,
-    searchFields: ['description'],
+    searchFields: chatSearchFields,
   });
 
   const loadEntries = useCallback(() => {
     if (db) {
-      getAll(db)
-        .then((list) => list.filter((item) => item.urlId && item.description))
+      getAllChatRecords(db)
+        .then((list) => {
+          const publicIds = new Set(list.map((item) => item.urlId));
+
+          return list
+            .filter((item) => item.messages?.length > 0)
+            .map((item) => ({
+              id: item.id,
+              urlId: item.urlId || item.id,
+              useRecordId: !item.urlId && publicIds.has(item.id),
+              timestamp: item.timestamp,
+              description: item.description?.trim() ? item.description : getChatHistoryTitle(migrateChatMessages(item)),
+            }));
+        })
         .then(setList)
         .catch((error) => toast.error(error.message));
     }
@@ -105,13 +190,14 @@ export const Menu = () => {
 
       // Delete the chat from the database
       await deleteById(db, id);
+      invalidateChatCache();
       console.log('Successfully deleted chat:', id);
     },
     [db],
   );
 
   const deleteItem = useCallback(
-    (event: React.UIEvent, item: ChatHistoryItem) => {
+    (event: React.UIEvent, item: ChatHistoryEntry) => {
       event.preventDefault();
       event.stopPropagation();
 
@@ -158,8 +244,10 @@ export const Menu = () => {
       console.log(`Starting bulk delete for ${itemsToDeleteIds.length} chats`, itemsToDeleteIds);
 
       let deletedCount = 0;
+
       const errors: string[] = [];
       const currentChatId = chatId.get();
+
       let shouldNavigate = false;
 
       // Process deletions sequentially using the shared deleteChat logic
@@ -265,7 +353,13 @@ export const Menu = () => {
     if (open) {
       loadEntries();
     }
-  }, [open, loadEntries]);
+  }, [open, loadEntries, activeChatId]);
+
+  useEffect(() => {
+    if (open && list.length > 0 && !transcriptModule.get().component) {
+      prefetchComponent(() => loadTranscript().catch(() => undefined));
+    }
+  }, [open, list.length]);
 
   // Exit selection mode when sidebar is closed
   useEffect(() => {
@@ -303,10 +397,19 @@ export const Menu = () => {
     };
   }, [isSettingsOpen]);
 
-  const handleDuplicate = async (id: string) => {
-    await duplicateCurrentChat(id);
-    loadEntries(); // Reload the list after duplication
-  };
+  useEffect(() => {
+    const handleOpenGitHubSettings = () => {
+      setSettingsInitialTab('github');
+      setIsSettingsOpen(true);
+      setOpen(false);
+    };
+
+    document.addEventListener('open-github-settings', handleOpenGitHubSettings);
+
+    return () => {
+      document.removeEventListener('open-github-settings', handleOpenGitHubSettings);
+    };
+  }, []);
 
   const handleSettingsClick = () => {
     setIsSettingsOpen(true);
@@ -315,6 +418,7 @@ export const Menu = () => {
 
   const handleSettingsClose = () => {
     setIsSettingsOpen(false);
+    setSettingsInitialTab(undefined);
   };
 
   const setDialogContentWithLogging = useCallback((content: DialogContent) => {
@@ -331,30 +435,27 @@ export const Menu = () => {
         variants={menuVariants}
         style={{ width: '340px' }}
         className={classNames(
-          'flex selection-accent flex-col side-menu fixed top-0 h-full rounded-r-2xl',
-          'bg-white dark:bg-gray-950 border-r border-bolt-elements-borderColor',
-          'shadow-sm text-sm',
-          isSettingsOpen ? 'z-40' : 'z-sidebar',
+          'selection-accent flex-col side-menu fixed top-0 h-full rounded-r-2xl',
+          'bg-bolt-elements-background-depth-1 border-r border-bolt-elements-borderColor',
+          'shadow-sm text-sm z-sidebar',
+          isSettingsOpen ? 'hidden' : 'flex',
         )}
       >
-        <div className="h-12 flex items-center justify-between px-4 border-b border-gray-100 dark:border-gray-800/50 bg-gray-50/50 dark:bg-gray-900/50 rounded-tr-2xl">
-          <div className="text-gray-900 dark:text-white font-medium"></div>
+        <div className="h-12 flex items-center justify-between px-4 border-b border-bolt-elements-borderColor bg-bolt-elements-background-depth-2 rounded-tr-2xl">
+          <div className="text-bolt-elements-textPrimary font-medium"></div>
           <div className="flex items-center gap-3">
-            <span className="font-medium text-sm text-gray-900 dark:text-white truncate">
+            <HelpButton onClick={() => setIsDocumentationOpen(true)} />
+            <span className="font-medium text-sm text-bolt-elements-textPrimary truncate">
               {profile?.username || 'Guest User'}
             </span>
-            <div className="flex items-center justify-center w-[32px] h-[32px] overflow-hidden bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-500 rounded-full shrink-0">
-              {profile?.avatar ? (
-                <img
-                  src={profile.avatar}
-                  alt={profile?.username || 'User'}
-                  className="w-full h-full object-cover"
-                  loading="eager"
-                  decoding="sync"
-                />
-              ) : (
-                <div className="i-ph:user-fill text-lg" />
-              )}
+            <div className="flex items-center justify-center w-[32px] h-[32px] overflow-hidden bg-bolt-elements-background-depth-3 text-bolt-elements-textSecondary rounded-full shrink-0">
+              <img
+                src={profile?.avatar || DEFAULT_AVATAR}
+                alt={profile?.username || 'User'}
+                className="w-full h-full object-cover"
+                loading="eager"
+                decoding="sync"
+              />
             </div>
           </div>
         </div>
@@ -387,7 +488,7 @@ export const Menu = () => {
                 <span className="i-ph:magnifying-glass h-4 w-4 text-gray-400 dark:text-gray-500" />
               </div>
               <input
-                className="w-full bg-gray-50 dark:bg-gray-900 relative pl-9 pr-3 py-2 rounded-lg focus:outline-none focus:ring-1 focus:ring-purple-500/50 text-sm text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-500 border border-gray-200 dark:border-gray-800"
+                className="w-full bg-bolt-elements-background-depth-2 relative pl-9 pr-3 py-2 rounded-lg focus:outline-none focus:ring-1 focus:ring-bolt-elements-borderColorActive/50 text-sm text-bolt-elements-textPrimary placeholder-bolt-elements-textTertiary border border-bolt-elements-borderColor"
                 type="search"
                 placeholder="Search chats..."
                 onChange={handleSearchChange}
@@ -413,55 +514,43 @@ export const Menu = () => {
               </div>
             )}
           </div>
-          <div className="flex-1 overflow-auto px-3 pb-3">
+          <div className="flex-1 overflow-auto modern-scrollbar px-3 pb-3">
             {filteredList.length === 0 && (
               <div className="px-4 text-gray-500 dark:text-gray-400 text-sm">
                 {list.length === 0 ? 'No previous conversations' : 'No matches found'}
               </div>
             )}
             <DialogRoot open={dialogContent !== null}>
-              {binDates(filteredList).map(({ category, items }) => (
-                <div key={category} className="mt-2 first:mt-0 space-y-1">
-                  <div className="text-xs font-medium text-gray-500 dark:text-gray-400 sticky top-0 z-1 bg-white dark:bg-gray-950 px-4 py-1">
-                    {category}
-                  </div>
-                  <div className="space-y-0.5 pr-1">
-                    {items.map((item) => (
-                      <HistoryItem
-                        key={item.id}
-                        item={item}
-                        exportChat={exportChat}
-                        onDelete={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          console.log('Delete triggered for item:', item);
-                          setDialogContentWithLogging({ type: 'delete', item });
-                        }}
-                        onDuplicate={() => handleDuplicate(item.id)}
-                        selectionMode={selectionMode}
-                        isSelected={selectedItems.includes(item.id)}
-                        onToggleSelection={toggleItemSelection}
-                      />
-                    ))}
-                  </div>
-                </div>
-              ))}
+              <Activity mode={open ? 'visible' : 'hidden'}>
+                <ChatHistoryList
+                  items={filteredList}
+                  activeChatId={activeChatId}
+                  selectionMode={selectionMode}
+                  selectedItems={selectedItems}
+                  onToggleSelection={toggleItemSelection}
+                  onDelete={setDialogContentWithLogging}
+                  onHistoryChange={loadEntries}
+                  onOpen={closeSidebar}
+                />
+              </Activity>
               <Dialog onBackdrop={closeDialog} onClose={closeDialog}>
                 {dialogContent?.type === 'delete' && (
                   <>
-                    <div className="p-6 bg-white dark:bg-gray-950">
-                      <DialogTitle className="text-gray-900 dark:text-white">Delete Chat?</DialogTitle>
-                      <DialogDescription className="mt-2 text-gray-600 dark:text-gray-400">
-                        <p>
-                          You are about to delete{' '}
-                          <span className="font-medium text-gray-900 dark:text-white">
-                            {dialogContent.item.description}
-                          </span>
-                        </p>
-                        <p className="mt-2">Are you sure you want to delete this chat?</p>
+                    <div className="p-6 bg-bolt-elements-background-depth-1">
+                      <DialogTitle className="text-bolt-elements-textPrimary">Delete Chat?</DialogTitle>
+                      <DialogDescription asChild>
+                        <div className="mt-2 text-sm text-bolt-elements-textSecondary">
+                          <p>
+                            You are about to delete{' '}
+                            <span className="font-medium text-bolt-elements-textPrimary">
+                              {dialogContent.item.description}
+                            </span>
+                          </p>
+                          <p className="mt-2">Are you sure you want to delete this chat?</p>
+                        </div>
                       </DialogDescription>
                     </div>
-                    <div className="flex justify-end gap-3 px-6 py-4 bg-gray-50 dark:bg-gray-900 border-t border-gray-100 dark:border-gray-800">
+                    <div className="flex justify-end gap-3 px-6 py-4 bg-bolt-elements-background-depth-2 border-t border-bolt-elements-borderColor">
                       <DialogButton type="secondary" onClick={closeDialog}>
                         Cancel
                       </DialogButton>
@@ -480,26 +569,28 @@ export const Menu = () => {
                 )}
                 {dialogContent?.type === 'bulkDelete' && (
                   <>
-                    <div className="p-6 bg-white dark:bg-gray-950">
-                      <DialogTitle className="text-gray-900 dark:text-white">Delete Selected Chats?</DialogTitle>
-                      <DialogDescription className="mt-2 text-gray-600 dark:text-gray-400">
-                        <p>
-                          You are about to delete {dialogContent.items.length}{' '}
-                          {dialogContent.items.length === 1 ? 'chat' : 'chats'}:
-                        </p>
-                        <div className="mt-2 max-h-32 overflow-auto border border-gray-100 dark:border-gray-800 rounded-md bg-gray-50 dark:bg-gray-900 p-2">
-                          <ul className="list-disc pl-5 space-y-1">
-                            {dialogContent.items.map((item) => (
-                              <li key={item.id} className="text-sm">
-                                <span className="font-medium text-gray-900 dark:text-white">{item.description}</span>
-                              </li>
-                            ))}
-                          </ul>
+                    <div className="p-6 bg-bolt-elements-background-depth-1">
+                      <DialogTitle className="text-bolt-elements-textPrimary">Delete Selected Chats?</DialogTitle>
+                      <DialogDescription asChild>
+                        <div className="mt-2 text-sm text-bolt-elements-textSecondary">
+                          <p>
+                            You are about to delete {dialogContent.items.length}{' '}
+                            {dialogContent.items.length === 1 ? 'chat' : 'chats'}:
+                          </p>
+                          <div className="mt-2 max-h-32 overflow-auto border border-bolt-elements-borderColor rounded-md bg-bolt-elements-background-depth-2 p-2">
+                            <ul className="list-disc pl-5 space-y-1">
+                              {dialogContent.items.map((item) => (
+                                <li key={item.id} className="text-sm">
+                                  <span className="font-medium text-bolt-elements-textPrimary">{item.description}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                          <p className="mt-3">Are you sure you want to delete these chats?</p>
                         </div>
-                        <p className="mt-3">Are you sure you want to delete these chats?</p>
                       </DialogDescription>
                     </div>
-                    <div className="flex justify-end gap-3 px-6 py-4 bg-gray-50 dark:bg-gray-900 border-t border-gray-100 dark:border-gray-800">
+                    <div className="flex justify-end gap-3 px-6 py-4 bg-bolt-elements-background-depth-2 border-t border-bolt-elements-borderColor">
                       <DialogButton type="secondary" onClick={closeDialog}>
                         Cancel
                       </DialogButton>
@@ -525,13 +616,43 @@ export const Menu = () => {
             </DialogRoot>
           </div>
           <div className="flex items-center justify-between border-t border-gray-200 dark:border-gray-800 px-4 py-3">
-            <SettingsButton onClick={handleSettingsClick} />
+            <div className="flex items-center gap-3">
+              <SettingsButton onClick={handleSettingsClick} />
+            </div>
             <ThemeSwitch />
           </div>
         </div>
       </motion.div>
 
-      <ControlPanel open={isSettingsOpen} onClose={handleSettingsClose} />
+      {/* Persistent sidebar trigger — always visible when sidebar is closed */}
+      {!open && !isSettingsOpen && (
+        <button
+          onClick={() => setOpen(true)}
+          className={classNames(
+            'fixed left-0 top-[72px] z-sidebar',
+            'bg-bolt-elements-background-depth-1',
+            'border border-l-0 border-bolt-elements-borderColor',
+            'rounded-r-lg p-1.5 shadow-sm',
+            'hover:bg-bolt-elements-background-depth-2',
+            'transition-colors',
+          )}
+          aria-label="Open sidebar"
+        >
+          <div className="i-ph:caret-right text-gray-500 dark:text-gray-400" />
+        </button>
+      )}
+
+      <ControlPanel
+        open={isSettingsOpen}
+        onClose={handleSettingsClose}
+        initialTab={settingsInitialTab}
+        onOpenDocs={() => setIsDocumentationOpen(true)}
+      />
+      {isDocumentationOpen && (
+        <Suspense fallback={null}>
+          <DocumentationPanel open={isDocumentationOpen} onClose={() => setIsDocumentationOpen(false)} />
+        </Suspense>
+      )}
     </>
   );
 };

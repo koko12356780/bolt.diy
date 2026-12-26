@@ -1,13 +1,14 @@
+/*
+ * This store runs in the browser, where Vite externalizes `node:buffer` and throws
+ * "Module 'node:buffer' has been externalized for browser compatibility". The bare
+ * `buffer` specifier is aliased to an ESM shim for the client environment in
+ * vite.config.ts, so it must not use the `node:` protocol here.
+ */
+// eslint-disable-next-line unicorn/prefer-node-protocol
+import { Buffer } from 'buffer';
 import type { PathWatcherEvent, WebContainer } from '@webcontainer/api';
-import { getEncoding } from 'istextorbinary';
 import { map, type MapStore } from 'nanostores';
-import { Buffer } from 'node:buffer';
-import { path } from '~/utils/path';
-import { bufferWatchEvents } from '~/utils/buffer';
-import { WORK_DIR } from '~/utils/constants';
-import { computeFileModifications } from '~/utils/diff';
-import { createScopedLogger } from '~/utils/logger';
-import { unreachable } from '~/utils/unreachable';
+import { applyFileWatchEvents } from './file-watch-events';
 import {
   addLockedFile,
   removeLockedFile,
@@ -19,12 +20,18 @@ import {
   isPathInLockedFolder,
   migrateLegacyLocks,
   clearCache,
+  clearAllLocksForChat,
 } from '~/lib/persistence/lockedFiles';
+import { hasUsedWorkspace, markWorkspaceUsed } from '~/lib/webcontainer/workspace-usage';
+import { bufferWatchEvents } from '~/utils/buffer';
+import { WORK_DIR } from '~/utils/constants';
+import { computeFileModifications } from '~/utils/diff';
 import { getCurrentChatId } from '~/utils/fileLocks';
+import { createScopedLogger } from '~/utils/logger';
+import { path } from '~/utils/path';
+import { unreachable } from '~/utils/unreachable';
 
 const logger = createScopedLogger('FilesStore');
-
-const utf8TextDecoder = new TextDecoder('utf8', { fatal: true });
 
 export interface File {
   type: 'file';
@@ -48,11 +55,6 @@ export class FilesStore {
   #webcontainer: Promise<WebContainer>;
 
   /**
-   * Tracks the number of files without folders.
-   */
-  #size = 0;
-
-  /**
    * @note Keeps track all modified files with their original content since the last user message.
    * Needs to be reset when the user sends another message and all changes have to be submitted
    * for the model to be aware of the changes.
@@ -70,7 +72,7 @@ export class FilesStore {
   files: MapStore<FileMap> = import.meta.hot?.data.files ?? map({});
 
   get filesCount() {
-    return this.#size;
+    return Object.values(this.files.get()).filter((entry) => entry?.type === 'file').length;
   }
 
   constructor(webcontainerPromise: Promise<WebContainer>) {
@@ -492,6 +494,47 @@ export class FilesStore {
     return { isLocked: false };
   }
 
+  /**
+   * Clear all locks for the current chat
+   * @param chatId Optional chat ID (defaults to current chat)
+   */
+  clearAllLocksForCurrentChat(chatId?: string): void {
+    const currentChatId = chatId || getCurrentChatId();
+    const currentFiles = this.files.get();
+    const updates: FileMap = {};
+
+    // Clear all isLocked flags in memory
+    for (const [path, dirent] of Object.entries(currentFiles)) {
+      if (dirent && 'isLocked' in dirent && dirent.isLocked) {
+        if (dirent.type === 'file') {
+          updates[path] = {
+            ...dirent,
+            isLocked: false,
+            lockedByFolder: undefined,
+          };
+        } else if (dirent.type === 'folder') {
+          updates[path] = {
+            type: dirent.type,
+            isLocked: false,
+          };
+        }
+      }
+    }
+
+    // Apply updates to the store
+    if (Object.keys(updates).length > 0) {
+      this.files.set({
+        ...currentFiles,
+        ...updates,
+      });
+    }
+
+    // Clear from localStorage
+    clearAllLocksForChat(currentChatId);
+
+    logger.info(`Cleared all locks for chat: ${currentChatId}`);
+  }
+
   getFile(filePath: string) {
     const dirent = this.files.get()[filePath];
 
@@ -547,6 +590,39 @@ export class FilesStore {
     this.#modifiedFiles.clear();
   }
 
+  /**
+   * Empties the store and the container's working directory.
+   *
+   * The file map is only a mirror of the container, so the two have to be
+   * cleared together. A map that stopped listing the outgoing project's files
+   * while those files were still on disk would keep serving them from the
+   * preview and fold them into the incoming chat's snapshot.
+   */
+  async reset({ clearContainer = true, skipUnusedWorkspace = false } = {}) {
+    this.files.set({});
+    this.#modifiedFiles.clear();
+    this.#deletedPaths.clear();
+    this.#persistDeletedPaths();
+
+    if (!clearContainer) {
+      return;
+    }
+
+    const container = await this.#webcontainer;
+
+    if (skipUnusedWorkspace && !hasUsedWorkspace(container)) {
+      return;
+    }
+
+    try {
+      for (const entry of await container.fs.readdir('.')) {
+        await container.fs.rm(entry, { recursive: true });
+      }
+    } catch (error) {
+      logger.error('Failed to empty the working directory', error);
+    }
+  }
+
   async saveFile(filePath: string, content: string) {
     const webcontainer = await this.#webcontainer;
 
@@ -561,6 +637,14 @@ export class FilesStore {
 
       if (!oldContent && oldContent !== '') {
         unreachable('Expected content to be defined');
+      }
+
+      const parentPath = path.dirname(relativePath);
+
+      markWorkspaceUsed(webcontainer);
+
+      if (parentPath !== '.') {
+        await webcontainer.fs.mkdir(parentPath, { recursive: true });
       }
 
       await webcontainer.fs.writeFile(relativePath, content);
@@ -680,8 +764,6 @@ export class FilesStore {
         updates[pathToDelete] = undefined; // Mark for deletion in the map update
 
         if (dirent?.type === 'file') {
-          this.#size--;
-
           if (this.#modifiedFiles.has(pathToDelete)) {
             this.#modifiedFiles.delete(pathToDelete);
           }
@@ -694,76 +776,10 @@ export class FilesStore {
   }
 
   #processEventBuffer(events: Array<[events: PathWatcherEvent[]]>) {
-    const watchEvents = events.flat(2);
+    const nextFiles = applyFileWatchEvents(this.files.get(), events.flat(2));
 
-    for (const { type, path, buffer } of watchEvents) {
-      // remove any trailing slashes
-      const sanitizedPath = path.replace(/\/+$/g, '');
-
-      switch (type) {
-        case 'add_dir': {
-          // we intentionally add a trailing slash so we can distinguish files from folders in the file tree
-          this.files.setKey(sanitizedPath, { type: 'folder' });
-          break;
-        }
-        case 'remove_dir': {
-          this.files.setKey(sanitizedPath, undefined);
-
-          for (const [direntPath] of Object.entries(this.files)) {
-            if (direntPath.startsWith(sanitizedPath)) {
-              this.files.setKey(direntPath, undefined);
-            }
-          }
-
-          break;
-        }
-        case 'add_file':
-        case 'change': {
-          if (type === 'add_file') {
-            this.#size++;
-          }
-
-          let content = '';
-
-          /**
-           * @note This check is purely for the editor. The way we detect this is not
-           * bullet-proof and it's a best guess so there might be false-positives.
-           * The reason we do this is because we don't want to display binary files
-           * in the editor nor allow to edit them.
-           */
-          const isBinary = isBinaryFile(buffer);
-
-          if (!isBinary) {
-            content = this.#decodeFileContent(buffer);
-          }
-
-          this.files.setKey(sanitizedPath, { type: 'file', content, isBinary });
-
-          break;
-        }
-        case 'remove_file': {
-          this.#size--;
-          this.files.setKey(sanitizedPath, undefined);
-          break;
-        }
-        case 'update_directory': {
-          // we don't care about these events
-          break;
-        }
-      }
-    }
-  }
-
-  #decodeFileContent(buffer?: Uint8Array) {
-    if (!buffer || buffer.byteLength === 0) {
-      return '';
-    }
-
-    try {
-      return utf8TextDecoder.decode(buffer);
-    } catch (error) {
-      console.log(error);
-      return '';
+    if (nextFiles) {
+      this.files.set(nextFiles);
     }
   }
 
@@ -778,6 +794,8 @@ export class FilesStore {
       }
 
       const dirPath = path.dirname(relativePath);
+
+      markWorkspaceUsed(webcontainer);
 
       if (dirPath !== '.') {
         await webcontainer.fs.mkdir(dirPath, { recursive: true });
@@ -798,8 +816,7 @@ export class FilesStore {
 
         this.#modifiedFiles.set(filePath, base64Content);
       } else {
-        const contentToWrite = (content as string).length === 0 ? ' ' : content;
-        await webcontainer.fs.writeFile(relativePath, contentToWrite);
+        await webcontainer.fs.writeFile(relativePath, content as string);
 
         this.files.setKey(filePath, {
           type: 'file',
@@ -830,6 +847,7 @@ export class FilesStore {
         throw new Error(`EINVAL: invalid folder path, create '${relativePath}'`);
       }
 
+      markWorkspaceUsed(webcontainer);
       await webcontainer.fs.mkdir(relativePath, { recursive: true });
 
       this.files.setKey(folderPath, { type: 'folder' });
@@ -858,7 +876,6 @@ export class FilesStore {
       this.#deletedPaths.add(filePath);
 
       this.files.setKey(filePath, undefined);
-      this.#size--;
 
       if (this.#modifiedFiles.has(filePath)) {
         this.#modifiedFiles.delete(filePath);
@@ -899,10 +916,6 @@ export class FilesStore {
 
           this.#deletedPaths.add(path);
 
-          if (dirent?.type === 'file') {
-            this.#size--;
-          }
-
           if (dirent?.type === 'file' && this.#modifiedFiles.has(path)) {
             this.#modifiedFiles.delete(path);
           }
@@ -930,22 +943,4 @@ export class FilesStore {
       logger.error('Failed to persist deleted paths to localStorage', error);
     }
   }
-}
-
-function isBinaryFile(buffer: Uint8Array | undefined) {
-  if (buffer === undefined) {
-    return false;
-  }
-
-  return getEncoding(convertToBuffer(buffer), { chunkLength: 100 }) === 'binary';
-}
-
-/**
- * Converts a `Uint8Array` into a Node.js `Buffer` by copying the prototype.
- * The goal is to  avoid expensive copies. It does create a new typed array
- * but that's generally cheap as long as it uses the same underlying
- * array buffer.
- */
-function convertToBuffer(view: Uint8Array): Buffer {
-  return Buffer.from(view.buffer, view.byteOffset, view.byteLength);
 }

@@ -1,40 +1,36 @@
-import { type ActionFunctionArgs } from '@remix-run/cloudflare';
+import type { UIMessage } from 'ai';
+import type { ActionFunctionArgs } from 'react-router';
+import { ApiError, toApiErrorResponse, toMissingCredentialError } from '~/lib/.server/api/errors';
+import { readJsonBody } from '~/lib/.server/api/read-body';
+import { REQUEST_LIMITS, enhancerRequestSchema, parseBody } from '~/lib/.server/api/schemas';
 import { streamText } from '~/lib/.server/llm/stream-text';
-import { stripIndents } from '~/utils/stripIndent';
-import type { ProviderInfo } from '~/types/model';
 import { getApiKeysFromCookie, getProviderSettingsFromCookie } from '~/lib/api/cookies';
-import { createScopedLogger } from '~/utils/logger';
+import { createMessage } from '~/lib/persistence/messageMigration';
+import { stripIndents } from '~/utils/stripIndent';
+
+const RATE_LIMIT_STREAM_MARKER = '\u0000bolt-prompt-enhancer-rate-limited\u0000';
 
 export async function action(args: ActionFunctionArgs) {
   return enhancerAction(args);
 }
 
-const logger = createScopedLogger('api.enhancher');
-
 async function enhancerAction({ context, request }: ActionFunctionArgs) {
-  const { message, model, provider } = await request.json<{
-    message: string;
-    model: string;
-    provider: ProviderInfo;
-    apiKeys?: Record<string, string>;
-  }>();
+  /*
+   * `provider` used to be destructured from an unvalidated body, so `{ provider: {} }`
+   * threw a TypeError reading `.name` and surfaced as a 500. Validated up front now.
+   */
+  let body;
 
-  const { name: providerName } = provider;
+  try {
+    const rawBody = await readJsonBody(request, { maxBytes: REQUEST_LIMITS.MAX_LLMCALL_BODY_BYTES });
 
-  // validate 'model' and 'provider' fields
-  if (!model || typeof model !== 'string') {
-    throw new Response('Invalid or missing model', {
-      status: 400,
-      statusText: 'Bad Request',
-    });
+    body = parseBody(enhancerRequestSchema, rawBody, 'enhancer');
+  } catch (error) {
+    return toApiErrorResponse(error);
   }
 
-  if (!providerName || typeof providerName !== 'string') {
-    throw new Response('Invalid or missing provider', {
-      status: 400,
-      statusText: 'Bad Request',
-    });
-  }
+  const { message, model } = body;
+  const providerName = body.provider.name;
 
   const cookieHeader = request.headers.get('Cookie');
   const apiKeys = getApiKeysFromCookie(cookieHeader);
@@ -43,9 +39,9 @@ async function enhancerAction({ context, request }: ActionFunctionArgs) {
   try {
     const result = await streamText({
       messages: [
-        {
+        createMessage({
           role: 'user',
-          content:
+          text:
             `[Model: ${model}]\n\n[Provider: ${providerName}]\n\n` +
             stripIndents`
             You are a professional prompt engineer specializing in crafting precise, effective prompts.
@@ -75,7 +71,7 @@ async function enhancerAction({ context, request }: ActionFunctionArgs) {
               ${message}
             </original_prompt>
           `,
-        },
+        }) as unknown as Omit<UIMessage, 'id'>,
       ],
       env: context.cloudflare?.env as any,
       apiKeys,
@@ -95,23 +91,40 @@ async function enhancerAction({ context, request }: ActionFunctionArgs) {
       },
     });
 
-    // Handle streaming errors in a non-blocking way
-    (async () => {
-      try {
-        for await (const part of result.fullStream) {
-          if (part.type === 'error') {
-            const error: any = part.error;
-            logger.error('Streaming error:', error);
-            break;
-          }
-        }
-      } catch (error) {
-        logger.error('Error processing stream:', error);
-      }
-    })();
+    const reader = result.fullStream.getReader();
+    const encoder = new TextEncoder();
 
-    // Return the text stream directly since it's already text data
-    return new Response(result.textStream, {
+    const textStream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+
+            if (done) {
+              controller.close();
+              return;
+            }
+
+            if (value.type === 'text-delta') {
+              controller.enqueue(encoder.encode(value.text));
+            } else if (value.type === 'error' && isRateLimitError(value.error)) {
+              controller.enqueue(encoder.encode(RATE_LIMIT_STREAM_MARKER));
+              controller.close();
+              await reader.cancel();
+
+              return;
+            }
+          }
+        } catch (error) {
+          controller.error(error);
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    });
+
+    return new Response(textStream, {
       status: 200,
       headers: {
         'Content-Type': 'text/event-stream',
@@ -120,18 +133,34 @@ async function enhancerAction({ context, request }: ActionFunctionArgs) {
       },
     });
   } catch (error: unknown) {
-    console.log(error);
-
-    if (error instanceof Error && error.message?.includes('API key')) {
-      throw new Response('Invalid or missing API key', {
-        status: 401,
-        statusText: 'Unauthorized',
-      });
+    if (isRateLimitError(error)) {
+      return toApiErrorResponse(
+        new ApiError('Prompt enhancement rate limited. Please try again shortly.', {
+          status: 429,
+          code: 'rate_limited',
+          isRetryable: true,
+          provider: providerName,
+          cause: error,
+        }),
+        providerName,
+      );
     }
 
-    throw new Response(null, {
-      status: 500,
-      statusText: 'Internal Server Error',
-    });
+    if (error instanceof Error && error.message?.includes('API key')) {
+      return toApiErrorResponse(toMissingCredentialError(providerName, error.message));
+    }
+
+    return toApiErrorResponse(error, providerName);
   }
+}
+
+function isRateLimitError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+
+  const statusCode = 'statusCode' in error ? error.statusCode : undefined;
+  const message = 'message' in error && typeof error.message === 'string' ? error.message : '';
+
+  return statusCode === 429 || /rate limit|too many requests|\b429\b/i.test(message);
 }

@@ -1,5 +1,5 @@
-import { createReadableStreamFromReadable } from '@remix-run/node';
-import type { ServerBuild } from '@remix-run/node';
+import { createReadableStreamFromReadable } from '@react-router/node';
+import type { ServerBuild } from 'react-router';
 import mime from 'mime';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -55,7 +55,8 @@ export async function serveAsset(req: Request, assetsPath: string): Promise<Resp
     return;
   }
 
-  const headers = new Headers();
+  // Match the app document's policy so Chromium can start workers from these assets.
+  const headers = new Headers({ 'Cross-Origin-Embedder-Policy': 'credentialless' });
   const mimeType = mime.getType(fullPath);
 
   if (mimeType) {

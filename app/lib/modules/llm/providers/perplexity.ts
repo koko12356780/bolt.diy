@@ -1,44 +1,20 @@
-import { BaseProvider } from '~/lib/modules/llm/base-provider';
-import type { ModelInfo } from '~/lib/modules/llm/types';
-import type { IProviderSetting } from '~/types/model';
-import type { LanguageModelV1 } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
+import type { LanguageModel } from 'ai';
+import { BaseProvider } from '~/lib/modules/llm/base-provider';
+import { PROVIDER_METADATA } from '~/lib/modules/llm/provider-metadata';
+import type { IProviderSetting } from '~/types/model';
 
 export default class PerplexityProvider extends BaseProvider {
-  name = 'Perplexity';
-  getApiKeyLink = 'https://www.perplexity.ai/settings/api';
-
-  config = {
-    apiTokenKey: 'PERPLEXITY_API_KEY',
-  };
-
-  staticModels: ModelInfo[] = [
-    {
-      name: 'llama-3.1-sonar-small-128k-online',
-      label: 'Sonar Small Online',
-      provider: 'Perplexity',
-      maxTokenAllowed: 8192,
-    },
-    {
-      name: 'llama-3.1-sonar-large-128k-online',
-      label: 'Sonar Large Online',
-      provider: 'Perplexity',
-      maxTokenAllowed: 8192,
-    },
-    {
-      name: 'llama-3.1-sonar-huge-128k-online',
-      label: 'Sonar Huge Online',
-      provider: 'Perplexity',
-      maxTokenAllowed: 8192,
-    },
-  ];
+  constructor() {
+    super(PROVIDER_METADATA.Perplexity);
+  }
 
   getModelInstance(options: {
     model: string;
     serverEnv: Env;
     apiKeys?: Record<string, string>;
     providerSettings?: Record<string, IProviderSetting>;
-  }): LanguageModelV1 {
+  }): LanguageModel {
     const { model, serverEnv, apiKeys, providerSettings } = options;
 
     const { apiKey } = this.getProviderBaseUrlAndKey({
@@ -58,6 +34,6 @@ export default class PerplexityProvider extends BaseProvider {
       apiKey,
     });
 
-    return perplexity(model);
+    return perplexity.chat(model);
   }
 }

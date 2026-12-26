@@ -1,67 +1,108 @@
-import type { Message } from 'ai';
-import { Fragment } from 'react';
-import { classNames } from '~/utils/classNames';
-import { AssistantMessage } from './AssistantMessage';
-import { UserMessage } from './UserMessage';
-import { useLocation } from '@remix-run/react';
-import { db, chatId } from '~/lib/persistence/useChatHistory';
-import { forkChat } from '~/lib/persistence/db';
+import type { UIMessage } from 'ai';
+import { forwardRef, Fragment, memo, useCallback, useMemo, type ForwardedRef } from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import { toast } from 'react-toastify';
-import { forwardRef } from 'react';
-import type { ForwardedRef } from 'react';
+import { AssistantMessage } from './AssistantMessage';
+import { isModelThinking, ThinkingIndicator } from './Thinking';
+import { UserMessage } from './UserMessage';
+import { forkChat } from '~/lib/persistence/db';
+import { getMessageText, hasMessageFlag } from '~/lib/persistence/messageMigration';
+import { db, chatId } from '~/lib/persistence/useChatHistory';
+import { EnhancedStreamingMessageParser } from '~/lib/runtime/enhanced-message-parser';
 import type { ProviderInfo } from '~/types/model';
+import { classNames } from '~/utils/classNames';
+
+/*
+ * v5 removed UIMessage.content, but Chat.client still needs to hand the parsed
+ * artifact/action stream to the renderer. useMessageParser turns the raw model
+ * text (which contains <boltArtifact>/<boltAction> tags) into the display text,
+ * so it travels on this side channel instead of overwriting `content`.
+ */
+export type DisplayMessage = UIMessage & { parsedContent?: string };
 
 interface MessagesProps {
   id?: string;
   className?: string;
   isStreaming?: boolean;
-  messages?: Message[];
-  append?: (message: Message) => void;
+  messages?: DisplayMessage[];
+  archivedMessages?: UIMessage[];
+  append?: (message: UIMessage) => void;
   chatMode?: 'discuss' | 'build';
   setChatMode?: (mode: 'discuss' | 'build') => void;
   model?: string;
   provider?: ProviderInfo;
-  addToolResult: ({ toolCallId, result }: { toolCallId: string; result: any }) => void;
+  addToolResult: (options: { tool: string; toolCallId: string; output: unknown }) => void;
 }
 
-export const Messages = forwardRef<HTMLDivElement, MessagesProps>(
+const ignoreArchivedToolResult = () => undefined;
+
+const MessagesWithRef = forwardRef<HTMLDivElement, MessagesProps>(
   (props: MessagesProps, ref: ForwardedRef<HTMLDivElement> | undefined) => {
-    const { id, isStreaming = false, messages = [] } = props;
+    const { id, isStreaming = false, messages = [], archivedMessages } = props;
     const location = useLocation();
+    const navigate = useNavigate();
 
-    const handleRewind = (messageId: string) => {
-      const searchParams = new URLSearchParams(location.search);
-      searchParams.set('rewindTo', messageId);
-      window.location.search = searchParams.toString();
-    };
-
-    const handleFork = async (messageId: string) => {
-      try {
-        if (!db || !chatId.get()) {
-          toast.error('Chat persistence is not available');
-          return;
-        }
-
-        const urlId = await forkChat(db, chatId.get()!, messageId);
-        window.location.href = `/chat/${urlId}`;
-      } catch (error) {
-        toast.error('Failed to fork chat: ' + (error as Error).message);
+    const archivedTranscript = useMemo<DisplayMessage[]>(() => {
+      if (!archivedMessages?.length) {
+        return [];
       }
-    };
+
+      // The snapshot already includes these actions. Parse their text without running workbench callbacks.
+      const parser = new EnhancedStreamingMessageParser({ artifactElement: () => '' });
+
+      return archivedMessages.map((message) =>
+        message.role === 'assistant'
+          ? { ...message, parsedContent: parser.parse(message.id, getMessageText(message), true) }
+          : message,
+      );
+    }, [archivedMessages]);
+
+    const transcript = [...archivedTranscript, ...messages];
+
+    const handleRewind = useCallback(
+      (messageId: string) => {
+        const searchParams = new URLSearchParams(location.search);
+        searchParams.set('rewindTo', messageId);
+        window.location.search = searchParams.toString();
+      },
+      [location.search],
+    );
+
+    const handleFork = useCallback(
+      async (messageId: string) => {
+        try {
+          if (!db || !chatId.get()) {
+            toast.error('Chat persistence is not available');
+            return;
+          }
+
+          const urlId = await forkChat(db, chatId.get()!, messageId);
+          navigate(`/chat/${urlId}`);
+        } catch (error) {
+          toast.error('Failed to fork chat: ' + (error as Error).message);
+        }
+      },
+      [navigate],
+    );
 
     return (
       <div id={id} className={props.className} ref={ref}>
-        {messages.length > 0
-          ? messages.map((message, index) => {
-              const { role, content, id: messageId, annotations, parts } = message;
+        {transcript.length > 0
+          ? transcript.map((message, index) => {
+              const { role, id: messageId, parts, parsedContent } = message;
               const isUserMessage = role === 'user';
               const isFirst = index === 0;
-              const isHidden = annotations?.includes('hidden');
+              const isHidden = hasMessageFlag(message, 'hidden');
 
               if (isHidden) {
                 return <Fragment key={index} />;
               }
 
+              /*
+               * Assistant bubbles render useMessageParser's output, which has
+               * already stripped boltArtifact/boltAction tags. Falling back to
+               * the raw parts would leak that markup into the UI.
+               */
               return (
                 <div
                   key={index}
@@ -69,14 +110,14 @@ export const Messages = forwardRef<HTMLDivElement, MessagesProps>(
                     'mt-4': !isFirst,
                   })}
                 >
-                  <div className="grid grid-col-1 w-full">
+                  <div className="grid grid-cols-1 w-full">
                     {isUserMessage ? (
-                      <UserMessage content={content} parts={parts} />
+                      <UserMessage content={getMessageText(message)} parts={parts} />
                     ) : (
                       <AssistantMessage
-                        content={content}
-                        annotations={message.annotations}
+                        content={parsedContent ?? getMessageText(message)}
                         messageId={messageId}
+                        isStreaming={isStreaming && index === transcript.length - 1}
                         onRewind={handleRewind}
                         onFork={handleFork}
                         append={props.append}
@@ -85,7 +126,9 @@ export const Messages = forwardRef<HTMLDivElement, MessagesProps>(
                         model={props.model}
                         provider={props.provider}
                         parts={parts}
-                        addToolResult={props.addToolResult}
+                        addToolResult={
+                          index < archivedTranscript.length ? ignoreArchivedToolResult : props.addToolResult
+                        }
                       />
                     )}
                   </div>
@@ -93,10 +136,10 @@ export const Messages = forwardRef<HTMLDivElement, MessagesProps>(
               );
             })
           : null}
-        {isStreaming && (
-          <div className="text-center w-full  text-bolt-elements-item-contentAccent i-svg-spinners:3-dots-fade text-4xl mt-4"></div>
-        )}
+        {isModelThinking(messages, isStreaming) && <ThinkingIndicator />}
       </div>
     );
   },
 );
+
+export const Messages = memo(MessagesWithRef);

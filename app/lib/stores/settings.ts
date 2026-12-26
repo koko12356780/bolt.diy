@@ -1,10 +1,10 @@
 import { atom, map } from 'nanostores';
-import { PROVIDER_LIST } from '~/utils/constants';
-import type { IProviderConfig } from '~/types/model';
-import type { TabVisibilityConfig, TabWindowConfig, UserTabConfig } from '~/components/@settings/core/types';
-import { DEFAULT_TAB_CONFIG } from '~/components/@settings/core/constants';
-import { toggleTheme } from './theme';
 import { create } from 'zustand';
+import { toggleTheme } from './theme';
+import { DEFAULT_TAB_CONFIG } from '~/components/@settings/core/default-tab-config';
+import type { TabVisibilityConfig, TabWindowConfig, UserTabConfig } from '~/components/@settings/core/types';
+import type { IProviderConfig, IProviderSetting } from '~/types/model';
+import { PROVIDER_LIST } from '~/utils/constants';
 
 export interface Shortcut {
   key: string;
@@ -52,21 +52,49 @@ export const shortcutsStore = map<Shortcuts>({
 
 // Create a single key for provider settings
 const PROVIDER_SETTINGS_KEY = 'provider_settings';
+const AUTO_ENABLED_KEY = 'auto_enabled_providers';
 
 // Add this helper function at the top of the file
 const isBrowser = typeof window !== 'undefined';
 
-// Initialize provider settings from both localStorage and defaults
+// Interface for configured provider info from server
+interface ConfiguredProvider {
+  name: string;
+  isConfigured: boolean;
+  configMethod: 'environment' | 'none';
+}
+
+// Fetch configured providers from server
+const fetchConfiguredProviders = async (): Promise<ConfiguredProvider[]> => {
+  try {
+    const response = await fetch('/api/configured-providers');
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
+
+    const data = (await response.json()) as { providers?: ConfiguredProvider[] };
+
+    return data.providers || [];
+  } catch (error) {
+    console.error('Error fetching configured providers:', error);
+    return [];
+  }
+};
+
+// Initialize provider settings from both localStorage and server-detected configuration
 const getInitialProviderSettings = (): ProviderSetting => {
   const initialSettings: ProviderSetting = {};
 
-  // Start with default settings
+  /*
+   * Providers remain disabled until the user chooses one during onboarding or
+   * enables it in Settings.
+   */
   PROVIDER_LIST.forEach((provider) => {
     initialSettings[provider.name] = {
       ...provider,
       settings: {
-        // Local providers should be disabled by default
-        enabled: !LOCAL_PROVIDERS.includes(provider.name),
+        enabled: false,
       },
     };
   });
@@ -92,10 +120,90 @@ const getInitialProviderSettings = (): ProviderSetting => {
   return initialSettings;
 };
 
+// Auto-enable providers that are configured on the server
+const autoEnableConfiguredProviders = async () => {
+  if (!isBrowser) {
+    return;
+  }
+
+  try {
+    if (!localStorage.getItem(PROVIDER_SETTINGS_KEY) || !localStorage.getItem(AUTO_ENABLED_KEY)) {
+      return;
+    }
+
+    const configuredProviders = await fetchConfiguredProviders();
+    const currentSettings = providersStore.get();
+    const savedSettings = localStorage.getItem(PROVIDER_SETTINGS_KEY);
+    const autoEnabledProviders = localStorage.getItem(AUTO_ENABLED_KEY);
+
+    // Track which providers were auto-enabled to avoid overriding user preferences
+    const previouslyAutoEnabled = autoEnabledProviders ? JSON.parse(autoEnabledProviders) : [];
+    const newlyAutoEnabled: string[] = [];
+
+    let hasChanges = false;
+
+    configuredProviders.forEach(({ name, isConfigured, configMethod }) => {
+      if (isConfigured && configMethod === 'environment' && LOCAL_PROVIDERS.includes(name)) {
+        const currentProvider = currentSettings[name];
+
+        if (currentProvider) {
+          /*
+           * Only auto-enable if:
+           * 1. Provider is not already enabled, AND
+           * 2. The provider was previously auto-enabled by this feature
+           */
+          const hasUserSettings = savedSettings !== null;
+          const wasAutoEnabled = previouslyAutoEnabled.includes(name);
+          const shouldAutoEnable = hasUserSettings && !currentProvider.settings.enabled && wasAutoEnabled;
+
+          if (shouldAutoEnable) {
+            currentSettings[name] = {
+              ...currentProvider,
+              settings: {
+                ...currentProvider.settings,
+                enabled: true,
+              },
+            };
+            newlyAutoEnabled.push(name);
+            hasChanges = true;
+          }
+        }
+      }
+    });
+
+    if (hasChanges) {
+      // Update the store
+      providersStore.set(currentSettings);
+
+      // Save to localStorage
+      localStorage.setItem(PROVIDER_SETTINGS_KEY, JSON.stringify(currentSettings));
+
+      // Update the auto-enabled providers list
+      const allAutoEnabled = [...new Set([...previouslyAutoEnabled, ...newlyAutoEnabled])];
+      localStorage.setItem(AUTO_ENABLED_KEY, JSON.stringify(allAutoEnabled));
+
+      console.log(`Auto-enabled providers: ${newlyAutoEnabled.join(', ')}`);
+    }
+  } catch (error) {
+    console.error('Error auto-enabling configured providers:', error);
+  }
+};
+
 export const providersStore = map<ProviderSetting>(getInitialProviderSettings());
 
+// Export the auto-enable function for use in components
+export const initializeProviders = autoEnableConfiguredProviders;
+
+// Initialize providers when the module loads (in browser only)
+if (isBrowser) {
+  // Use a small delay to ensure DOM and other resources are ready
+  setTimeout(() => {
+    autoEnableConfiguredProviders();
+  }, 100);
+}
+
 // Create a function to update provider settings that handles both store and persistence
-export const updateProviderSettings = (provider: string, settings: ProviderSetting) => {
+export const updateProviderSettings = (provider: string, settings: IProviderSetting) => {
   const currentSettings = providersStore.get();
 
   // Create new provider config with updated settings
@@ -113,6 +221,37 @@ export const updateProviderSettings = (provider: string, settings: ProviderSetti
   // Save to localStorage
   const allSettings = providersStore.get();
   localStorage.setItem(PROVIDER_SETTINGS_KEY, JSON.stringify(allSettings));
+
+  // If this is a local provider, update the auto-enabled tracking
+  if (LOCAL_PROVIDERS.includes(provider) && updatedProvider.settings.enabled !== undefined) {
+    updateAutoEnabledTracking(provider, updatedProvider.settings.enabled);
+  }
+};
+
+// Update auto-enabled tracking when user manually changes provider settings
+const updateAutoEnabledTracking = (providerName: string, isEnabled: boolean) => {
+  if (!isBrowser) {
+    return;
+  }
+
+  try {
+    const autoEnabledProviders = localStorage.getItem(AUTO_ENABLED_KEY);
+    const currentAutoEnabled = autoEnabledProviders ? JSON.parse(autoEnabledProviders) : [];
+
+    if (isEnabled) {
+      // If user enables provider, add to auto-enabled list (for future detection)
+      if (!currentAutoEnabled.includes(providerName)) {
+        currentAutoEnabled.push(providerName);
+        localStorage.setItem(AUTO_ENABLED_KEY, JSON.stringify(currentAutoEnabled));
+      }
+    } else {
+      // If user disables provider, remove from auto-enabled list (respect user choice)
+      const updatedAutoEnabled = currentAutoEnabled.filter((name: string) => name !== providerName);
+      localStorage.setItem(AUTO_ENABLED_KEY, JSON.stringify(updatedAutoEnabled));
+    }
+  } catch (error) {
+    console.error('Error updating auto-enabled tracking:', error);
+  }
 };
 
 export const isDebugMode = atom(false);
@@ -216,9 +355,14 @@ const getInitialTabConfiguration = (): TabWindowConfig => {
     }
 
     // Ensure proper typing of loaded configuration
-    return {
-      userTabs: parsed.userTabs.filter((tab: TabVisibilityConfig): tab is UserTabConfig => tab.window === 'user'),
-    };
+    const savedTabs = parsed.userTabs.filter(
+      (tab: TabVisibilityConfig): tab is UserTabConfig => tab.window === 'user' && Boolean(tab.id),
+    );
+
+    const savedIds = new Set(savedTabs.map((tab: UserTabConfig) => tab.id));
+    const missingDefaults = defaultConfig.userTabs.filter((tab) => !savedIds.has(tab.id));
+
+    return { userTabs: [...savedTabs, ...missingDefaults] };
   } catch (error) {
     console.warn('Failed to parse tab configuration:', error);
     return defaultConfig;

@@ -1,15 +1,18 @@
-import { useParams } from '@remix-run/react';
-import { classNames } from '~/utils/classNames';
-import { type ChatHistoryItem } from '~/lib/persistence';
+import { forwardRef, type ForwardedRef, useCallback } from 'react';
+import { Link, useParams, useSearchParams } from 'react-router';
+import { loadTranscript } from '~/components/chat/load-transcript';
+import { Checkbox } from '~/components/ui/Checkbox';
 import WithTooltip from '~/components/ui/Tooltip';
 import { useEditChatDescription } from '~/lib/hooks';
-import { forwardRef, type ForwardedRef, useCallback } from 'react';
-import { Checkbox } from '~/components/ui/Checkbox';
+import { db, prefetchChat, type ChatHistoryEntry } from '~/lib/persistence';
+import { classNames } from '~/utils/classNames';
 
 interface HistoryItemProps {
-  item: ChatHistoryItem;
+  item: ChatHistoryEntry;
+  activeChatId?: string;
   onDelete?: (event: React.UIEvent) => void;
   onDuplicate?: (id: string) => void;
+  onOpen?: () => void;
   exportChat: (id?: string) => void;
   selectionMode?: boolean;
   isSelected?: boolean;
@@ -18,15 +21,31 @@ interface HistoryItemProps {
 
 export function HistoryItem({
   item,
+  activeChatId,
   onDelete,
   onDuplicate,
+  onOpen,
   exportChat,
   selectionMode = false,
   isSelected = false,
   onToggleSelection,
 }: HistoryItemProps) {
   const { id: urlId } = useParams();
-  const isActiveChat = urlId === item.urlId;
+  const [searchParams] = useSearchParams();
+  const chatPath = `/chat/${item.urlId}${item.useRecordId ? '?by=record' : ''}`;
+
+  const isActiveChat =
+    activeChatId === item.id || (urlId === item.urlId && (searchParams.get('by') === 'record') === !!item.useRecordId);
+
+  const prefetch = () => {
+    if (!selectionMode && !isActiveChat) {
+      if (!item.useRecordId) {
+        prefetchChat(db, item.urlId, item.id);
+      }
+
+      void loadTranscript().catch(() => undefined);
+    }
+  };
 
   const { editing, handleChange, handleBlur, handleSubmit, handleKeyDown, currentDescription, toggleEditMode } =
     useEditChatDescription({
@@ -42,9 +61,16 @@ export function HistoryItem({
         e.stopPropagation();
         console.log('Item clicked in selection mode:', item.id);
         onToggleSelection?.(item.id);
+      } else if (e.button === 0 && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        if (isActiveChat && !urlId) {
+          // The first save can appear in history while the current build is still on the home route.
+          e.preventDefault();
+        } else {
+          onOpen?.();
+        }
       }
     },
-    [selectionMode, item.id, onToggleSelection],
+    [selectionMode, item.id, onToggleSelection, isActiveChat, urlId, onOpen],
   );
 
   const handleCheckboxChange = useCallback(() => {
@@ -68,11 +94,12 @@ export function HistoryItem({
   return (
     <div
       className={classNames(
-        'group rounded-lg text-sm text-gray-700 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-gray-50/80 dark:hover:bg-gray-800/30 overflow-hidden flex justify-between items-center px-3 py-2 transition-colors',
-        { 'text-gray-900 dark:text-white bg-gray-50/80 dark:bg-gray-800/30': isActiveChat },
+        'group rounded-lg text-sm text-bolt-elements-textSecondary hover:text-bolt-elements-textPrimary hover:bg-bolt-elements-item-backgroundActive overflow-hidden flex justify-between items-center px-3 py-2 transition-colors',
+        { 'text-bolt-elements-textPrimary bg-bolt-elements-item-backgroundActive': isActiveChat },
         { 'cursor-pointer': selectionMode },
       )}
       onClick={selectionMode ? handleItemClick : undefined}
+      onMouseEnter={prefetch}
     >
       {selectionMode && (
         <div className="flex items-center mr-2" onClick={(e) => e.stopPropagation()}>
@@ -89,7 +116,7 @@ export function HistoryItem({
         <form onSubmit={handleSubmit} className="flex-1 flex items-center gap-2">
           <input
             type="text"
-            className="flex-1 bg-white dark:bg-gray-900 text-gray-900 dark:text-white rounded-md px-3 py-1.5 text-sm border border-gray-200 dark:border-gray-800 focus:outline-none focus:ring-1 focus:ring-purple-500/50"
+            className="flex-1 bg-bolt-elements-background-depth-2 text-bolt-elements-textPrimary rounded-md px-3 py-1.5 text-sm border border-bolt-elements-borderColor focus:outline-none focus:ring-1 focus:ring-bolt-elements-borderColorActive/50"
             autoFocus
             value={currentDescription}
             onChange={handleChange}
@@ -103,10 +130,11 @@ export function HistoryItem({
           />
         </form>
       ) : (
-        <a
-          href={`/chat/${item.urlId}`}
+        <Link
+          to={chatPath}
           className="flex w-full relative truncate block"
-          onClick={selectionMode ? handleItemClick : undefined}
+          onClick={handleItemClick}
+          onFocus={prefetch}
         >
           <WithTooltip tooltip={currentDescription}>
             <span className="truncate pr-24">{currentDescription}</span>
@@ -151,7 +179,7 @@ export function HistoryItem({
               />
             </div>
           </div>
-        </a>
+        </Link>
       )}
     </div>
   );

@@ -1,15 +1,18 @@
-import { memo, useMemo, useState, useEffect, useCallback } from 'react';
 import { useStore } from '@nanostores/react';
-import { workbenchStore } from '~/lib/stores/workbench';
-import type { FileMap } from '~/lib/stores/files';
-import type { EditorDocument } from '~/components/editor/codemirror/CodeMirrorEditor';
 import { diffLines, type Change } from 'diff';
-import { getHighlighter } from 'shiki';
-import '~/styles/diff-view.css';
-import { diffFiles, extractRelativePath } from '~/utils/diff';
-import type { FileHistory } from '~/types/actions';
-import { getLanguageFromExtension } from '~/utils/getLanguageFromExtension';
+import { memo, useMemo, useState, useEffect, useCallback } from 'react';
+import { createHighlighter } from 'shiki';
+import { processChanges, type DiffBlock } from './diff-model';
+import type { EditorDocument } from '~/components/editor/codemirror/CodeMirrorEditor';
+import { sanitizeCodeHtml } from '~/lib/security/sanitize';
+import type { FileMap } from '~/lib/stores/files';
 import { themeStore } from '~/lib/stores/theme';
+import { workbenchStore } from '~/lib/stores/workbench';
+import '~/styles/diff-view.css';
+import type { FileHistory } from '~/types/actions';
+import { getThemeMode } from '~/types/theme';
+import { diffFiles, extractRelativePath } from '~/utils/diff';
+import { getLanguageFromFilename } from '~/utils/getLanguageFromExtension';
 
 interface CodeComparisonProps {
   beforeCode: string;
@@ -20,17 +23,6 @@ interface CodeComparisonProps {
   darkTheme: string;
 }
 
-interface DiffBlock {
-  lineNumber: number;
-  content: string;
-  type: 'added' | 'removed' | 'unchanged';
-  correspondingLine?: number;
-  charChanges?: Array<{
-    value: string;
-    type: 'added' | 'removed' | 'unchanged';
-  }>;
-}
-
 interface FullscreenButtonProps {
   onClick: () => void;
   isFullscreen: boolean;
@@ -39,7 +31,7 @@ interface FullscreenButtonProps {
 const FullscreenButton = memo(({ onClick, isFullscreen }: FullscreenButtonProps) => (
   <button
     onClick={onClick}
-    className="ml-4 p-1 rounded hover:bg-bolt-elements-background-depth-3 text-bolt-elements-textTertiary hover:text-bolt-elements-textPrimary transition-colors"
+    className="ml-4 p-1 rounded bg-bolt-elements-background-depth-2 hover:bg-bolt-elements-background-depth-3 text-bolt-elements-textTertiary hover:text-bolt-elements-textPrimary transition-colors"
     title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
   >
     <div className={isFullscreen ? 'i-ph:corners-in' : 'i-ph:corners-out'} />
@@ -60,261 +52,11 @@ const FullscreenOverlay = memo(({ isFullscreen, children }: { isFullscreen: bool
   );
 });
 
-const MAX_FILE_SIZE = 1024 * 1024; // 1MB
-const BINARY_REGEX = /[\x00-\x08\x0E-\x1F]/;
-
-const isBinaryFile = (content: string) => {
-  return content.length > MAX_FILE_SIZE || BINARY_REGEX.test(content);
-};
-
-const processChanges = (beforeCode: string, afterCode: string) => {
-  try {
-    if (isBinaryFile(beforeCode) || isBinaryFile(afterCode)) {
-      return {
-        beforeLines: [],
-        afterLines: [],
-        hasChanges: false,
-        lineChanges: { before: new Set(), after: new Set() },
-        unifiedBlocks: [],
-        isBinary: true,
-      };
-    }
-
-    // Normalize line endings and content
-    const normalizeContent = (content: string): string[] => {
-      return content
-        .replace(/\r\n/g, '\n')
-        .split('\n')
-        .map((line) => line.trimEnd());
-    };
-
-    const beforeLines = normalizeContent(beforeCode);
-    const afterLines = normalizeContent(afterCode);
-
-    // Early return if files are identical
-    if (beforeLines.join('\n') === afterLines.join('\n')) {
-      return {
-        beforeLines,
-        afterLines,
-        hasChanges: false,
-        lineChanges: { before: new Set(), after: new Set() },
-        unifiedBlocks: [],
-        isBinary: false,
-      };
-    }
-
-    const lineChanges = {
-      before: new Set<number>(),
-      after: new Set<number>(),
-    };
-
-    const unifiedBlocks: DiffBlock[] = [];
-
-    // Compare lines directly for more accurate diff
-    let i = 0,
-      j = 0;
-
-    while (i < beforeLines.length || j < afterLines.length) {
-      if (i < beforeLines.length && j < afterLines.length && beforeLines[i] === afterLines[j]) {
-        // Unchanged line
-        unifiedBlocks.push({
-          lineNumber: j,
-          content: afterLines[j],
-          type: 'unchanged',
-          correspondingLine: i,
-        });
-        i++;
-        j++;
-      } else {
-        // Look ahead for potential matches
-        let matchFound = false;
-        const lookAhead = 3; // Number of lines to look ahead
-
-        // Try to find matching lines ahead
-        for (let k = 1; k <= lookAhead && i + k < beforeLines.length && j + k < afterLines.length; k++) {
-          if (beforeLines[i + k] === afterLines[j]) {
-            // Found match in after lines - mark lines as removed
-            for (let l = 0; l < k; l++) {
-              lineChanges.before.add(i + l);
-              unifiedBlocks.push({
-                lineNumber: i + l,
-                content: beforeLines[i + l],
-                type: 'removed',
-                correspondingLine: j,
-                charChanges: [{ value: beforeLines[i + l], type: 'removed' }],
-              });
-            }
-            i += k;
-            matchFound = true;
-            break;
-          } else if (beforeLines[i] === afterLines[j + k]) {
-            // Found match in before lines - mark lines as added
-            for (let l = 0; l < k; l++) {
-              lineChanges.after.add(j + l);
-              unifiedBlocks.push({
-                lineNumber: j + l,
-                content: afterLines[j + l],
-                type: 'added',
-                correspondingLine: i,
-                charChanges: [{ value: afterLines[j + l], type: 'added' }],
-              });
-            }
-            j += k;
-            matchFound = true;
-            break;
-          }
-        }
-
-        if (!matchFound) {
-          // No match found - try to find character-level changes
-          if (i < beforeLines.length && j < afterLines.length) {
-            const beforeLine = beforeLines[i];
-            const afterLine = afterLines[j];
-
-            // Find common prefix and suffix
-            let prefixLength = 0;
-
-            while (
-              prefixLength < beforeLine.length &&
-              prefixLength < afterLine.length &&
-              beforeLine[prefixLength] === afterLine[prefixLength]
-            ) {
-              prefixLength++;
-            }
-
-            let suffixLength = 0;
-
-            while (
-              suffixLength < beforeLine.length - prefixLength &&
-              suffixLength < afterLine.length - prefixLength &&
-              beforeLine[beforeLine.length - 1 - suffixLength] === afterLine[afterLine.length - 1 - suffixLength]
-            ) {
-              suffixLength++;
-            }
-
-            const prefix = beforeLine.slice(0, prefixLength);
-            const beforeMiddle = beforeLine.slice(prefixLength, beforeLine.length - suffixLength);
-            const afterMiddle = afterLine.slice(prefixLength, afterLine.length - suffixLength);
-            const suffix = beforeLine.slice(beforeLine.length - suffixLength);
-
-            if (beforeMiddle || afterMiddle) {
-              // There are character-level changes
-              if (beforeMiddle) {
-                lineChanges.before.add(i);
-                unifiedBlocks.push({
-                  lineNumber: i,
-                  content: beforeLine,
-                  type: 'removed',
-                  correspondingLine: j,
-                  charChanges: [
-                    { value: prefix, type: 'unchanged' },
-                    { value: beforeMiddle, type: 'removed' },
-                    { value: suffix, type: 'unchanged' },
-                  ],
-                });
-                i++;
-              }
-
-              if (afterMiddle) {
-                lineChanges.after.add(j);
-                unifiedBlocks.push({
-                  lineNumber: j,
-                  content: afterLine,
-                  type: 'added',
-                  correspondingLine: i - 1,
-                  charChanges: [
-                    { value: prefix, type: 'unchanged' },
-                    { value: afterMiddle, type: 'added' },
-                    { value: suffix, type: 'unchanged' },
-                  ],
-                });
-                j++;
-              }
-            } else {
-              // No character-level changes found, treat as regular line changes
-              if (i < beforeLines.length) {
-                lineChanges.before.add(i);
-                unifiedBlocks.push({
-                  lineNumber: i,
-                  content: beforeLines[i],
-                  type: 'removed',
-                  correspondingLine: j,
-                  charChanges: [{ value: beforeLines[i], type: 'removed' }],
-                });
-                i++;
-              }
-
-              if (j < afterLines.length) {
-                lineChanges.after.add(j);
-                unifiedBlocks.push({
-                  lineNumber: j,
-                  content: afterLines[j],
-                  type: 'added',
-                  correspondingLine: i - 1,
-                  charChanges: [{ value: afterLines[j], type: 'added' }],
-                });
-                j++;
-              }
-            }
-          } else {
-            // Handle remaining lines
-            if (i < beforeLines.length) {
-              lineChanges.before.add(i);
-              unifiedBlocks.push({
-                lineNumber: i,
-                content: beforeLines[i],
-                type: 'removed',
-                correspondingLine: j,
-                charChanges: [{ value: beforeLines[i], type: 'removed' }],
-              });
-              i++;
-            }
-
-            if (j < afterLines.length) {
-              lineChanges.after.add(j);
-              unifiedBlocks.push({
-                lineNumber: j,
-                content: afterLines[j],
-                type: 'added',
-                correspondingLine: i - 1,
-                charChanges: [{ value: afterLines[j], type: 'added' }],
-              });
-              j++;
-            }
-          }
-        }
-      }
-    }
-
-    // Sort blocks by line number
-    const processedBlocks = unifiedBlocks.sort((a, b) => a.lineNumber - b.lineNumber);
-
-    return {
-      beforeLines,
-      afterLines,
-      hasChanges: lineChanges.before.size > 0 || lineChanges.after.size > 0,
-      lineChanges,
-      unifiedBlocks: processedBlocks,
-      isBinary: false,
-    };
-  } catch (error) {
-    console.error('Error processing changes:', error);
-    return {
-      beforeLines: [],
-      afterLines: [],
-      hasChanges: false,
-      lineChanges: { before: new Set(), after: new Set() },
-      unifiedBlocks: [],
-      error: true,
-      isBinary: false,
-    };
-  }
-};
-
 const lineNumberStyles =
   'w-9 shrink-0 pl-2 py-1 text-left font-mono text-bolt-elements-textTertiary border-r border-bolt-elements-borderColor bg-bolt-elements-background-depth-1';
 const lineContentStyles =
   'px-1 py-1 font-mono whitespace-pre flex-1 group-hover:bg-bolt-elements-background-depth-2 text-bolt-elements-textPrimary';
+
 const diffPanelStyles = 'h-full overflow-auto diff-panel-content';
 
 // Updated color styles for better consistency
@@ -374,15 +116,17 @@ const NoChangesView = memo(
                 <span className="mr-2"> </span>
                 <span
                   dangerouslySetInnerHTML={{
-                    __html: highlighter
-                      ? highlighter
-                          .codeToHtml(line, {
-                            lang: language,
-                            theme: theme === 'dark' ? 'github-dark' : 'github-light',
-                          })
-                          .replace(/<\/?pre[^>]*>/g, '')
-                          .replace(/<\/?code[^>]*>/g, '')
-                      : line,
+                    __html: sanitizeCodeHtml(
+                      highlighter
+                        ? highlighter
+                            .codeToHtml(line, {
+                              lang: language,
+                              theme: getThemeMode(theme) === 'dark' ? 'github-dark' : 'github-light',
+                            })
+                            .replace(/<\/?pre[^>]*>/g, '')
+                            .replace(/<\/?code[^>]*>/g, '')
+                        : line,
+                    ),
                   }}
                 />
               </div>
@@ -424,11 +168,14 @@ const CodeLine = memo(
       if (type === 'unchanged' || !block.charChanges) {
         const highlightedCode = highlighter
           ? highlighter
-              .codeToHtml(content, { lang: language, theme: theme === 'dark' ? 'github-dark' : 'github-light' })
+              .codeToHtml(content, {
+                lang: language,
+                theme: getThemeMode(theme) === 'dark' ? 'github-dark' : 'github-light',
+              })
               .replace(/<\/?pre[^>]*>/g, '')
               .replace(/<\/?code[^>]*>/g, '')
           : content;
-        return <span dangerouslySetInnerHTML={{ __html: highlightedCode }} />;
+        return <span dangerouslySetInnerHTML={{ __html: sanitizeCodeHtml(highlightedCode) }} />;
       }
 
       return (
@@ -440,13 +187,19 @@ const CodeLine = memo(
               ? highlighter
                   .codeToHtml(change.value, {
                     lang: language,
-                    theme: theme === 'dark' ? 'github-dark' : 'github-light',
+                    theme: getThemeMode(theme) === 'dark' ? 'github-dark' : 'github-light',
                   })
                   .replace(/<\/?pre[^>]*>/g, '')
                   .replace(/<\/?code[^>]*>/g, '')
               : change.value;
 
-            return <span key={index} className={changeClass} dangerouslySetInnerHTML={{ __html: highlightedCode }} />;
+            return (
+              <span
+                key={index}
+                className={changeClass}
+                dangerouslySetInnerHTML={{ __html: sanitizeCodeHtml(highlightedCode) }}
+              />
+            );
           })}
         </>
       );
@@ -494,7 +247,6 @@ const FileInfo = memo(
       const changes = diffLines(beforeCode, afterCode, {
         newlineIsToken: false,
         ignoreWhitespace: true,
-        ignoreCase: false,
       });
 
       return changes.reduce(
@@ -554,7 +306,7 @@ const getSharedHighlighter = async () => {
     return highlighterPromise;
   }
 
-  highlighterPromise = getHighlighter({
+  highlighterPromise = createHighlighter({
     themes: ['github-dark', 'github-light'],
     langs: [
       'typescript',
@@ -684,6 +436,7 @@ export const DiffView = memo(({ fileHistory, setFileHistory }: DiffViewProps) =>
 
       // Normalizar o conteúdo para comparação
       const normalizedCurrentContent = currentContent.replace(/\r\n/g, '\n').trim();
+
       const normalizedOriginalContent = (existingHistory?.originalContent || file.content)
         .replace(/\r\n/g, '\n')
         .trim();
@@ -767,7 +520,7 @@ export const DiffView = memo(({ fileHistory, setFileHistory }: DiffViewProps) =>
 
   const history = fileHistory[selectedFile];
   const effectiveOriginalContent = history?.originalContent || originalContent;
-  const language = getLanguageFromExtension(selectedFile.split('.').pop() || '');
+  const language = getLanguageFromFilename(selectedFile);
 
   try {
     return (

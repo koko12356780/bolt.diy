@@ -1,17 +1,31 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'react-toastify';
 import type { ProviderInfo } from '~/types/model';
 import { createScopedLogger } from '~/utils/logger';
 
 const logger = createScopedLogger('usePromptEnhancement');
+const RESPONSE_IDLE_TIMEOUT_MS = 120_000;
+const RATE_LIMIT_STREAM_MARKER = '\u0000bolt-prompt-enhancer-rate-limited\u0000';
 
 export function usePromptEnhancer() {
   const [enhancingPrompt, setEnhancingPrompt] = useState(false);
   const [promptEnhanced, setPromptEnhanced] = useState(false);
+  const activeRequest = useRef<AbortController | undefined>(undefined);
 
-  const resetEnhancer = () => {
+  const resetEnhancer = useCallback(() => {
+    activeRequest.current?.abort();
+    activeRequest.current = undefined;
     setEnhancingPrompt(false);
     setPromptEnhanced(false);
-  };
+  }, []);
+
+  useEffect(
+    () => () => {
+      activeRequest.current?.abort();
+      activeRequest.current = undefined;
+    },
+    [],
+  );
 
   const enhancePrompt = async (
     input: string,
@@ -20,64 +34,116 @@ export function usePromptEnhancer() {
     provider: ProviderInfo,
     apiKeys?: Record<string, string>,
   ) => {
+    activeRequest.current?.abort();
+
+    const request = new AbortController();
+    activeRequest.current = request;
     setEnhancingPrompt(true);
     setPromptEnhanced(false);
 
-    const requestBody: any = {
-      message: input,
-      model,
-      provider,
-    };
+    const abortOnIdle = () => request.abort(new DOMException('Prompt enhancement timed out', 'TimeoutError'));
 
-    if (apiKeys) {
-      requestBody.apiKeys = apiKeys;
-    }
+    let idleTimer = setTimeout(abortOnIdle, RESPONSE_IDLE_TIMEOUT_MS);
 
-    const response = await fetch('/api/enhancer', {
-      method: 'POST',
-      body: JSON.stringify(requestBody),
-    });
+    try {
+      const response = await fetch('/api/enhancer', {
+        method: 'POST',
+        body: JSON.stringify({ message: input, model, provider, apiKeys }),
+        signal: request.signal,
+      });
+      request.signal.throwIfAborted();
 
-    const reader = response.body?.getReader();
+      if (!response.ok || !response.body) {
+        let message = `Prompt enhancement failed (HTTP ${response.status})`;
 
-    const originalInput = input;
+        try {
+          const responseBody: unknown = await response.json();
 
-    if (reader) {
-      const decoder = new TextDecoder();
+          if (
+            typeof responseBody === 'object' &&
+            responseBody !== null &&
+            'message' in responseBody &&
+            typeof responseBody.message === 'string'
+          ) {
+            message = responseBody.message;
+          }
+        } catch {
+          // Keep the HTTP status message when the endpoint did not return JSON.
+        }
 
-      let _input = '';
-      let _error;
+        const error = new Error(message) as Error & { statusCode?: number };
+        error.statusCode = response.status;
+        throw error;
+      }
+
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+      const reader = response.body.getReader();
+
+      let enhancedInput = '';
+      let hasContent = false;
 
       try {
-        setInput('');
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(abortOnIdle, RESPONSE_IDLE_TIMEOUT_MS);
 
-        while (true) {
-          const { value, done } = await reader.read();
+        for (let next = await reader.read(); !next.done; next = await reader.read()) {
+          request.signal.throwIfAborted();
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(abortOnIdle, RESPONSE_IDLE_TIMEOUT_MS);
 
-          if (done) {
-            break;
+          const text = decoder.decode(next.value, { stream: true });
+          enhancedInput += text;
+
+          if (enhancedInput.includes(RATE_LIMIT_STREAM_MARKER)) {
+            const error = new Error('Prompt enhancement rate limited. Please try again shortly.') as Error & {
+              statusCode?: number;
+            };
+            error.statusCode = 429;
+            throw error;
           }
 
-          _input += decoder.decode(value);
+          hasContent ||= text.trim().length > 0;
 
-          logger.trace('Set input', _input);
-
-          setInput(_input);
+          if (text && hasContent) {
+            setInput(enhancedInput);
+          }
         }
-      } catch (error) {
-        _error = error;
-        setInput(originalInput);
+
+        request.signal.throwIfAborted();
       } finally {
-        if (_error) {
-          logger.error(_error);
-        }
+        reader.releaseLock();
+      }
 
-        setEnhancingPrompt(false);
+      // Flush the decoder so an incomplete final UTF-8 sequence fails the request.
+      decoder.decode();
+
+      if (hasContent) {
         setPromptEnhanced(true);
+      }
+    } catch (error) {
+      if (activeRequest.current === request) {
+        const wasAborted = request.signal.aborted;
+        request.abort();
+        setInput(input);
+        logger.error(error);
 
-        setTimeout(() => {
-          setInput(_input);
-        });
+        if (!wasAborted) {
+          const statusCode = (error as { statusCode?: number })?.statusCode;
+          const message = error instanceof Error ? error.message : 'Please try again.';
+
+          toast.error(
+            statusCode === 429 || /rate limit|too many requests/i.test(message)
+              ? 'Prompt enhancement rate limited. Please try again shortly.'
+              : `Unable to enhance prompt: ${message}`,
+          );
+        }
+      }
+    } finally {
+      clearTimeout(idleTimer);
+
+      if (activeRequest.current === request) {
+        activeRequest.current = undefined;
+        setEnhancingPrompt(false);
       }
     }
   };
